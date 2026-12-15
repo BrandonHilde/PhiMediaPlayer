@@ -1,0 +1,1027 @@
+# PHI Media's playback: a file opened with medialib, its sound played through an SDL3 audio stream,
+# and its pictures decoded on a thread of their own, a few ahead of when they're shown.
+#
+# The clock is the sound's when there is sound: where the sound sent so far ends, less what SDL still
+# has queued. Without sound (or after it ends) it's the wall clock, carried on from where the sound
+# left it. The decoder thread fills a pool of pictures (SLOTS of them), each with its time, and
+# Present picks the newest that's due.
+#
+#   if (Play.Open: path) ...           # false: Play.error says why
+#   call Play.Update;                  # each frame: sound topped up, the end noticed
+#   if (Play.Present: texture) ...     # a newer picture put in the texture
+#   call Play.Seek: us; call Play.Toggle; call Play.Close;
+
+use vendor.sdl3;
+use medialib;
+use memory.mem;
+use user.threads;
+use player.gpu;
+use player.pool;
+
+phi.Play:Library
+{
+	const int SLOTS: 6;
+	const int FREE: 0;
+	const int READY: 1;
+	const int READING: 2;
+	const int VIS_FRAMES: 262144;       # recent sound, mono, for drawing it (a power of two)
+
+	# the file
+	str path: '';
+	str name: '';
+	str error: '';
+	str about: '';                      # what's in it, in words
+	str skipped: '';                    # tracks medialib can't decode yet ('AV1 video and Opus sound')
+	ptr<u8> bytes: 0;
+	ptr<MdMedia> m: 0;
+	bln loaded: false;
+	bln has_audio: false;
+	bln has_video: false;
+	i64 duration_us: 0;
+	int width: 0;
+	int height: 0;
+
+	# sound
+	ptr<SDL_AudioStream> stream: 0;
+	int rate: 0;
+	bln audio_eof: false;
+	i64 audio_end_us: 0;                # when the last sound sent to SDL ends
+	f32 volume: 1.0;
+	bln muted: false;
+	# the sound is kept topped up by a thread of its own, so nothing the window does can starve it;
+	# what it and the rest share is under audio_lock
+	lock audio_lock;
+	int audio_thread: -1;
+	bln audio_quit: false;
+
+	# the clock
+	bln playing: false;
+	bln holding: false;                 # playing, but waiting for the first picture after a seek
+	bln ended: false;
+	bln looping: false;
+	i64 anchor_us: 0;
+	u64 anchor_ns: 0;
+	i64 latency_us: 0;                  # how long sound takes from SDL's stream to being heard
+	i64 last_clock: 0;                  # (the clock never goes back while playing)
+	int long_steps: 0;
+
+	# the decoder thread, and what it shares with the rest (under frames_lock)
+	ptr<MdVideo> video: 0;
+	int thread: -1;
+	lock frames_lock;
+	ptr<u32> slot_pixels[6];
+	int slot_room[6];
+	int slot_w[6];
+	int slot_h[6];
+	int slot_bits[6];                   # its samples' bits: 8 (a byte each) or 10 (two bytes each)
+	i64 slot_us[6];
+	int slot_state[6];
+	u32 slot_gen[6];
+	u32 seek_gen: 0;
+	i64 seek_target: 0;
+	bln quit: false;
+	bln video_eof: false;
+	str video_error: '';
+
+	# what's shown
+	bln want_first: false;
+	bln have_picture: false;
+	i64 shown_us: -1;
+	int frames_shown: 0;
+	int frames_skipped: 0;              # decoded, but due only after a newer one was
+	i64 biggest_step: 0;                # the most the clock moved between two Presents
+	i64 last_present_t: 0;
+
+	# recent sound
+	i16 vis[262144];
+	int vis_end: 0;
+	i64 vis_end_us: 0;
+
+	# ---------------------------------------------------------------- opening and closing
+
+	[Open: ptr<u8> file: 0; : bln]
+		call Close;
+		error is '';
+		path is file;
+		name is (BaseName: file);
+		i64 size: (OS.FileSize: path);
+		if size < 0
+			error is 'Can't open ' name;
+			return false;
+		;;
+		if size is 0
+			error is name ' is empty';
+			return false;
+		;;
+		if size > 2000000000
+			error is name ' is too big (PHI Media reads files of up to 2 GB)';
+			return false;
+		;;
+		bytes is new u8[size as int];
+		if bytes is 0
+			error is 'Not enough memory for ' name;
+			return false;
+		;;
+		int got: (OS.ReadFile: path bytes size as int);
+		if got <= 0
+			error is 'Can't read ' name;
+			call Close;
+			return false;
+		;;
+		m is (MdMedia.Open: bytes got as u32);
+		if m is 0
+			error is name ': ' MdMedia.error;
+			call Unsupported: bytes got as u32 true true;
+			call Close;
+			return false;
+		;;
+		has_audio is m.has_audio and m.rate > 0 and m.packet_count > 0;
+		has_video is m.has_video and m.vcount > 0;
+		if has_video
+			video is (MdVideo.Open: m);
+			# AV1's work splits across threads (tiles, filters): the pool gives it some, and big
+			# pictures' colours are made on them too
+			if video is not 0 and video.av1 is not 0
+				call Pool.Start: 14;
+				video.av1.run_jobs is addr Pool.Av1;
+			;;
+			if video is 0
+				video_error is MdMedia.error;
+				has_video is false;
+			;;
+		;;
+		if not has_audio and not has_video
+			error is name ': nothing in it can be played';
+			if video_error.len > 0
+				error++ ' (' video_error ')';
+			;;
+			call Unsupported: bytes got as u32 true true;
+			call Close;
+			return false;
+		;;
+		width is m.width;
+		height is m.height;
+		duration_us is m.duration_us;
+		if duration_us <= 0
+			duration_us is (LastTime);
+		;;
+		call Describe;
+		# a track passed over for its codec (sound plays, its VP9 video doesn't): say so
+		if not has_video or not has_audio
+			str had: error;
+			error is '';
+			call Unsupported: bytes got as u32 not has_video not has_audio;
+			if error.len > 0
+				about++ '  ·  ' skipped ' not supported';
+			;;
+			error is had;
+		;;
+		if has_audio
+			call OpenSound;
+		;;
+		loaded is true;
+		ended is false;
+		if has_video
+			seek_gen is 1;
+			seek_target is 0;
+			video_eof is false;
+			want_first is true;
+			quit is false;
+			thread is (Threads.Start: addr DecodeLoop 0 StackSize.HUGE);
+			if thread < 0
+				error is 'The video decoder couldn't start';
+				call Close;
+				return false;
+			;;
+		;;
+		call ResetVis: 0;
+		audio_eof is false;
+		audio_end_us is 0;
+		anchor_us is 0;
+		anchor_ns is (SDL.GetTicksNS);
+		last_clock is 0;
+		if has_audio
+			call Pump;
+			audio_quit is false;
+			audio_thread is (Threads.Start: addr AudioLoop 0 StackSize.HUGE);
+			if audio_thread < 0
+				error is 'The sound couldn't start';
+				call Close;
+				return false;
+			;;
+		;;
+		call Resume;
+	[end: true]
+
+	[OpenSound]
+		rate is m.rate;
+		SDL_AudioSpec spec;
+		spec.format is SDL.AUDIO_S16;
+		spec.channels is 2;
+		spec.freq is rate;
+		stream is (SDL.OpenAudioDeviceStream: SDL.AUDIO_DEVICE_DEFAULT_PLAYBACK addr spec 0 0);
+		if stream is 0
+			log 'PHI Media: no sound device: ' (SDL.GetError) '\n';
+			has_audio is false;
+			return;
+		;;
+		call ApplyVolume;
+		# what the device holds: the sound being heard is that far behind what SDL has taken
+		SDL_AudioSpec device;
+		int frames: 0;
+		latency_us is 0;
+		if (SDL.GetAudioDeviceFormat: (SDL.GetAudioStreamDevice: stream) addr device addr frames)
+			if device.freq > 0 and frames > 0
+				latency_us is (frames as i64) * 1000000 / (device.freq as i64);
+			;;
+		;;
+	[end]
+
+	[Close]
+		if audio_thread >= 0
+			locked audio_lock
+				audio_quit is true;
+			;;
+			call Threads.Wait: audio_thread;
+			audio_thread is -1;
+			audio_quit is false;
+		;;
+		if thread >= 0
+			locked frames_lock
+				quit is true;
+			;;
+			call Threads.Wait: thread;
+			thread is -1;
+			quit is false;
+		;;
+		if video is not 0
+			call MdVideo.Free: video;
+			video is 0;
+		;;
+		if stream is not 0
+			call SDL.DestroyAudioStream: stream;
+			stream is 0;
+		;;
+		if m is not 0
+			call MdMedia.Close: m;
+			m is 0;
+		;;
+		if bytes is not 0
+			free bytes;
+			bytes is 0;
+		;;
+		while int i: 0; i < SLOTS; i++;
+			ptr<u32> px: slot_pixels:i;
+			if px is not 0
+				free px;
+			;;
+			slot_pixels:i is 0;
+			slot_room:i is 0;
+			slot_state:i is FREE;
+		;;
+		loaded is false;
+		playing is false;
+		ended is false;
+		has_audio is false;
+		has_video is false;
+		have_picture is false;
+		shown_us is -1;
+		frames_shown is 0;
+		duration_us is 0;
+		video_error is '';
+	[end]
+
+	# The time of the last packet, for a file that doesn't say how long it is.
+	[LastTime: : i64]
+		i64 last: 0;
+		if m.vcount > 0
+			while u32 i: 0; i < m.vcount; i++;
+				ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+				if p.us > last
+					last is p.us;
+				;;
+			;;
+		;;
+		if m.packet_count > 0
+			ptr<MdPacket> a: m.packets + (m.packet_count - 1) * sizeof MdPacket;
+			if a.us > last
+				last is a.us;
+			;;
+		;;
+	[end: last]
+
+	[Describe]
+		about is '';
+		when m.format
+			is MdMedia.MP3
+				about is 'MP3';
+			;;
+			is MdMedia.WAV
+				about is 'WAV';
+			;;
+			is MdMedia.WEBM
+				about is 'WebM';
+			;;
+			is MdMedia.OGG
+				about is 'Ogg';
+			;;
+			is MdMedia.MP4
+				about is 'MP4';
+			;;
+			else
+				about is 'Media';
+			;;
+		;;
+		if has_video
+			about++ '  ·  ' (CodecName: m.vcodec) ' ' width '×' height;
+		;;
+		if has_audio
+			about++ '  ·  ';
+			if m.format is not MdMedia.MP3 and not (m.format is MdMedia.WAV and m.codec is MdMedia.CODEC_PCM)
+				about++ (CodecName: m.codec) ' ';
+			;;
+			about++ m.rate / 1000 '.' (m.rate % 1000) / 100 ' kHz';
+			if m.channels is 1
+				about++ ' mono';
+			;;
+			elif m.channels is 2
+				about++ ' stereo';
+			;;
+			else
+				about++ ' ' m.channels ' channels';
+			;;
+		;;
+	[end]
+
+	# The file opened again taking every track, whatever its codec, to say which ones medialib
+	# can't decode yet (of the kinds asked about). If there are any, error says so, and skipped
+	# names them.
+	[Unsupported: ptr<u8> data: 0; u32 length: 0; bln video_too: true; bln sound_too: true;]
+		skipped is '';
+		MdMedia.any_codec is true;
+		ptr<MdMedia> all: (MdMedia.Open: data length);
+		MdMedia.any_codec is false;
+		if all is 0 return;
+		bln bad_video: video_too and all.has_video and not (MdMedia.Decodes: all.vcodec);
+		bln bad_sound: sound_too and all.has_audio and not (MdMedia.Decodes: all.codec);
+		if bad_video
+			skipped is (CodecName: all.vcodec) ' video';
+		;;
+		if bad_sound
+			if bad_video
+				skipped++ ' and ';
+			;;
+			skipped++ (CodecName: all.codec) ' sound';
+		;;
+		call MdMedia.Close: all;
+		if skipped.len is 0 return;
+		if bad_video and bad_sound
+			error is skipped ' aren't supported yet: ' name;
+		;;
+		else
+			error is skipped ' isn't supported yet: ' name;
+		;;
+	[end]
+
+	[CodecName: int codec: 0; : ptr<u8>]
+		when codec
+			is MdMedia.CODEC_MP3
+				return 'MP3';
+			;;
+			is MdMedia.CODEC_PCM
+				return 'PCM';
+			;;
+			is MdMedia.CODEC_VORBIS
+				return 'Vorbis';
+			;;
+			is MdMedia.CODEC_AAC
+				return 'AAC';
+			;;
+			is MdMedia.CODEC_VP8
+				return 'VP8';
+			;;
+			is MdMedia.CODEC_H264
+				return 'H.264';
+			;;
+			is MdMedia.CODEC_OPUS
+				return 'Opus';
+			;;
+			is MdMedia.CODEC_FLAC
+				return 'FLAC';
+			;;
+			is MdMedia.CODEC_VP9
+				return 'VP9';
+			;;
+			is MdMedia.CODEC_AV1
+				return 'AV1';
+			;;
+			else
+			;;
+		;;
+	[end: '?']
+
+	[BaseName: ptr<u8> file: 0; : ptr<u8>]
+		int start: 0;
+		int i: 0;
+		while file:i is not 0
+			if file:i is '/' or file:i is '\\'
+				start is i + 1;
+			;;
+			i++;
+		;;
+	[end: file + start]
+
+	# ---------------------------------------------------------------- sound
+
+	[ApplyVolume]
+		if stream is 0 return;
+		f32 gain: volume * volume;          # (loudness follows the square more nearly than the line)
+		if muted
+			gain is 0.0;
+		;;
+		bln ok: (SDL.SetAudioStreamGain: stream gain);
+	[end]
+
+	[SetVolume: f64 v: 1.0;]
+		if v < 0.0
+			v is 0.0;
+		;;
+		if v > 1.0
+			v is 1.0;
+		;;
+		volume is v;
+		muted is false;
+		call ApplyVolume;
+	[end]
+
+	[ToggleMute]
+		muted is not muted;
+		call ApplyVolume;
+	[end]
+
+	# The sound thread: tops the sound up every 10 ms, until Close.
+	[AudioLoop: int unused: 0;]
+		while true
+			bln stop: false;
+			locked audio_lock
+				stop is audio_quit;
+			;;
+			if stop
+				break;
+			;;
+			call Pump;
+			call OS.Sleep: 10;
+		;;
+	[end]
+
+	# Keeps about 300 ms of sound queued in SDL, and a copy of it for Levels. It takes audio_lock
+	# itself: a caller doesn't hold it.
+	[Pump]
+		if m is 0 or not has_audio or stream is 0 return;
+		int want: rate * 4 * 3 / 10;
+		locked audio_lock
+			while not audio_eof and (SDL.GetAudioStreamQueued: stream) < want
+				int n: (m.ReadAudio);
+				if n <= 0
+					audio_eof is true;
+					bln flushed: (SDL.FlushAudioStream: stream);
+					break;
+				;;
+				bln put: (SDL.PutAudioStreamData: stream addr m.pcm n * 4);
+				audio_end_us is m.audio_us + (n as i64) * 1000000 / rate;
+				unsafe
+					while int i: 0; i < n; i++;
+						int l: m.pcm:(i * 2);
+						int r: m.pcm:(i * 2 + 1);
+						vis:(vis_end & (VIS_FRAMES - 1)) is ((l + r) / 2) as i16;
+						vis_end is (vis_end + 1) & 0x3FFFFFFF;
+					;;
+				;;
+				vis_end_us is audio_end_us;
+			;;
+		;;
+	[end]
+
+	[ResetVis: i64 us: 0;]
+		call Mem.Fill: addr vis 0 sizeof vis;
+		vis_end is 0;
+		vis_end_us is us;
+	[end]
+
+	# How loud the sound was over `bars` stretches of `chunk_us` each, the last ending at the clock:
+	# 0 to 1 in levels, oldest first.
+	[Levels: ptr<f32> levels: 0; int bars: 0; i64 chunk_us: 33333;]
+		if not has_audio or rate <= 0
+			while int i: 0; i < bars; i++;
+				levels:i is 0.0;
+			;;
+			return;
+		;;
+		i64 t: (Clock);
+		locked audio_lock
+			call LevelsAt: levels bars chunk_us t;
+		;;
+	[end]
+
+	[LevelsAt: ptr<f32> levels: 0; int bars: 0; i64 chunk_us: 33333; i64 t: 0;]
+		int chunk: ((chunk_us * rate) / 1000000) as int;
+		if chunk < 16
+			chunk is 16;
+		;;
+		i64 back: ((vis_end_us - t) * rate) / 1000000;      # frames from the clock to the end
+		int end_at: vis_end - (back as int);
+		unsafe
+			while int b: 0; b < bars; b++;
+				int to: end_at - (bars - 1 - b) * chunk;
+				int from: to - chunk;
+				i64 sum: 0;
+				int step: chunk / 64 + 1;
+				int count: 0;
+				int k: from;
+				while k < to
+					if k >= 0 and k < vis_end and vis_end - k < VIS_FRAMES
+						int s: vis:(k & (VIS_FRAMES - 1));
+						sum++ (s as i64) * (s as i64);
+					;;
+					count++;
+					k++ step;
+				;;
+				f64 rms: 0.0;
+				if count > 0
+					rms is (Float.Sqrt: (sum as f64) / (count as f64)) / 32768.0;
+				;;
+				# a gentle curve, so quiet passages still show
+				f64 level: (Float.Sqrt: rms) * 1.25;
+				if level > 1.0
+					level is 1.0;
+				;;
+				levels:b is level;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- the clock and moving it
+
+	# Where playing is, in microseconds. It runs on the wall clock, which is smooth, and is steered
+	# towards the sound's place (where what SDL has taken ends, less what the device still holds),
+	# which moves in steps as the device takes sound in blocks: a little each time it's asked, or at
+	# once if the two are far apart.
+	[Clock: : i64]
+		if not loaded return 0;
+		if not playing return anchor_us;
+		u64 now: (SDL.GetTicksNS);
+		i64 t: anchor_us + ((now - anchor_ns) / 1000) as i64;
+		if has_audio
+			int queued: 0;
+			bln more: false;
+			i64 sent: 0;
+			locked audio_lock
+				queued is (SDL.GetAudioStreamQueued: stream);
+				more is not audio_eof;
+				sent is audio_end_us;
+			;;
+			if queued > 0 or more
+				i64 heard: sent - ((queued as i64) * 1000000) / ((rate * 4) as i64) - latency_us;
+				i64 off: heard - t;
+				if off > 150000 or off < -150000
+					anchor_us is heard;
+					anchor_ns is now;
+					t is heard;
+					last_clock is heard;
+				;;
+				else
+					anchor_us is anchor_us + off / 32;
+					t is t + off / 32;
+				;;
+			;;
+		;;
+		if t < last_clock
+			t is last_clock;
+		;;
+		last_clock is t;
+	[end: t]
+
+	[Pause]
+		holding is false;
+		if not playing return;
+		anchor_us is (Clock);
+		playing is false;
+		if stream is not 0
+			bln ok: (SDL.PauseAudioStreamDevice: stream);
+		;;
+	[end]
+
+	[Resume]
+		holding is false;
+		if not loaded or playing return;
+		if ended
+			call Seek: 0;
+		;;
+		anchor_ns is (SDL.GetTicksNS);
+		playing is true;
+		if stream is not 0
+			bln ok: (SDL.ResumeAudioStreamDevice: stream);
+		;;
+	[end]
+
+	[Toggle]
+		if playing or holding
+			call Pause;
+		;;
+		else
+			call Resume;
+		;;
+	[end]
+
+	[Seek: i64 us: 0;]
+		if not loaded return;
+		if us < 0
+			us is 0;
+		;;
+		if duration_us > 0 and us > duration_us
+			us is duration_us;
+		;;
+		ended is false;
+		# with pictures, playing waits for the first one at the new place, so the two start together
+		if has_video and playing
+			call Pause;
+			holding is true;
+		;;
+		if has_audio
+			locked audio_lock
+				bln cleared: (SDL.ClearAudioStream: stream);
+				call m.SeekAudio: us;
+				audio_eof is false;
+				audio_end_us is us;
+				call ResetVis: us;
+			;;
+			call Pump;
+		;;
+		anchor_us is us;
+		anchor_ns is (SDL.GetTicksNS);
+		last_clock is us;
+		if has_video
+			locked frames_lock
+				seek_target is us;
+				seek_gen++;
+				video_eof is false;
+			;;
+			want_first is true;
+		;;
+	[end]
+
+	# Each frame: sound topped up, and the end noticed (where playing stops, or starts again).
+	[Update]
+		if not loaded return;
+		if holding
+			# a seek past the last picture: there's none to wait for
+			bln none: false;
+			locked frames_lock
+				none is video_eof;
+			;;
+			if none
+				call Resume;
+			;;
+		;;
+		if not playing return;
+		bln sound_done: true;
+		if has_audio
+			locked audio_lock
+				sound_done is audio_eof and (SDL.GetAudioStreamQueued: stream) is 0;
+			;;
+		;;
+		bln video_done: true;
+		if has_video
+			locked frames_lock
+				video_done is video_eof;
+				while int i: 0; i < SLOTS; i++;
+					if slot_state:i is not FREE and slot_gen:i is seek_gen
+						video_done is false;
+					;;
+				;;
+			;;
+		;;
+		i64 t: (Clock);
+		# (past the end by a while: with sound, it leads and pictures still to come are dropped; with
+		# pictures alone, every one is shown, however late a slow decoder makes them)
+		bln past: duration_us > 0 and t > duration_us + 1500000 and (has_audio or not has_video);
+		if (sound_done and video_done) or past
+			if looping
+				call Seek: 0;
+				return;
+			;;
+			call Pause;
+			ended is true;
+			if duration_us > 0
+				anchor_us is duration_us;
+			;;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- pictures
+
+	# Puts the newest picture that's due in the texture (or after a seek, the first there is): true if
+	# there was one.
+	[Present: ptr<GpuYuv> yuv: 0; : bln]
+		if not has_video return false;
+		i64 t: (Clock);
+		if playing and t - last_present_t > biggest_step and t - last_present_t < 1000000
+			biggest_step is t - last_present_t;
+		;;
+		if playing and t - last_present_t > 25000 and t - last_present_t < 1000000
+			long_steps++;
+		;;
+		last_present_t is t;
+		int pick: -1;
+		locked frames_lock
+			i64 best: 0;
+			while int i: 0; i < SLOTS; i++;
+				if slot_state:i is READY
+					if slot_gen:i is not seek_gen
+						slot_state:i is FREE;
+					;;
+					elif slot_us:i <= t + 5000 and (pick < 0 or slot_us:i > best)
+						pick is i;
+						best is slot_us:i;
+					;;
+				;;
+			;;
+			if pick >= 0
+				# the ones it passes over are too late to show
+				while int i: 0; i < SLOTS; i++;
+					if i is not pick and slot_state:i is READY and slot_us:i < best
+						slot_state:i is FREE;
+						frames_skipped++;
+					;;
+				;;
+			;;
+			elif want_first
+				while int i: 0; i < SLOTS; i++;
+					if slot_state:i is READY and (pick < 0 or slot_us:i < best)
+						pick is i;
+						best is slot_us:i;
+					;;
+				;;
+			;;
+			if pick >= 0
+				slot_state:pick is READING;
+			;;
+		;;
+		if pick < 0 return false;
+		bln first: want_first;
+		want_first is false;
+		int w: slot_w:pick;
+		int h: slot_h:pick;
+		# the slot holds Y (w by h), then U and V (cw by ch each), as the GPU's three planes take them
+		# (a byte a sample, or above 8 bits two)
+		int cw: (w + 1) >> 1;
+		int ch: (h + 1) >> 1;
+		int bits: slot_bits:pick;
+		int bps: 1;
+		if bits > 8
+			bps is 2;
+		;;
+		call SetColours: bits;
+		call Gpu.ResizeYuv: yuv w h cw ch bps;
+		ptr<u8> from: slot_pixels:pick as ptr<u8>;
+		int ny: w * h * bps;
+		int nc: cw * ch * bps;
+		call Mem.Copy: yuv.y.pixels as ptr<u8> from ny as u32;
+		call Mem.Copy: yuv.u.pixels as ptr<u8> from + ny nc as u32;
+		call Mem.Copy: yuv.v.pixels as ptr<u8> from + ny + nc nc as u32;
+		call Gpu.Changed: yuv.y;
+		call Gpu.Changed: yuv.u;
+		call Gpu.Changed: yuv.v;
+		shown_us is slot_us:pick;
+		have_picture is true;
+		frames_shown++;
+		locked frames_lock
+			slot_state:pick is FREE;
+		;;
+		if first and holding
+			call Resume;
+		;;
+	[end: true]
+
+	# The picture video has taken, as its planes one after another: Y, U, V (4:2:0); w and cw count bytes
+	[CopyPlanes: ptr<MdVideo> video: 0; ptr<u8> to: 0; int w: 0; int h: 0; int cw: 0; int ch: 0;]
+		while int y: 0; y < h; y++;
+			call Mem.Copy: to + y * w video.out_y + y * video.ys w as u32;
+		;;
+		ptr<u8> u: to + w * h;
+		ptr<u8> v: u + cw * ch;
+		while int y: 0; y < ch; y++;
+			call Mem.Copy: u + y * cw video.out_u + y * video.uvs cw as u32;
+			call Mem.Copy: v + y * cw video.out_v + y * video.uvs cw as u32;
+		;;
+	[end]
+
+	# The GPU's colour matrix for the video's pictures: BT.709 when the stream says so or for HD when it
+	# doesn't say, BT.2020 when it says so, else BT.601; HDR's (PQ or HLG) made SDR by the shader; video range (16 to 235) or full, as MdVideo.ToArgb has them
+	[SetColours: int bits: 8;]
+		int matrix: 2;
+		bln full: false;
+		if video.codec is MdMedia.CODEC_AV1
+			matrix is video.av1.matrix_coefficients;
+			full is (video.av1.color_range is 1);
+		;;
+		elif video.codec is MdMedia.CODEC_H264
+			matrix is video.h264.sps.matrix;
+			full is video.h264.sps.full_range;
+		;;
+		bln hd: (matrix is 1 or ((matrix is 2 or matrix is 0) and height >= 720));
+		f64 kr: 0.299;
+		f64 kb: 0.114;
+		if hd
+			kr is 0.2126;
+			kb is 0.0722;
+		;;
+		# BT.2020's (matrix coefficients 9 and 10: its non-constant luminance form for both)
+		if matrix is 9 or matrix is 10
+			kr is 0.2627;
+			kb is 0.0593;
+		;;
+		f64 kg: 1.0 - kr - kb;
+		# Y' = (y - yo) * ys, Cb = (u - c0) * cs, Cr = (v - c0) * cs, the samples 0 to 1 (of top, the
+		# largest a sample of these bits can be; video range is 16 to 235 times 2^(bits - 8))
+		f64 top: ((1 << bits) - 1) as f64;
+		f64 unit: (1 << (bits - 8)) as f64;
+		f64 ys: top / (219.0 * unit);
+		f64 yo: 16.0 * unit / top;
+		f64 cs: top / (224.0 * unit);
+		if full
+			ys is 1.0;
+			yo is 0.0;
+			cs is 1.0;
+		;;
+		f64 c0: 128.0 * unit / top;
+		# a texture of more than 8 bits is R16: what the shader reads is the sample over 65535, the
+		# matrix's Y, U and V parts each scaled to make it the sample over top
+		f64 t: 1.0;
+		if bits > 8
+			t is 65535.0 / top;
+		;;
+		f64 rv: 2.0 * (1.0 - kr) * cs;
+		f64 bu: 2.0 * (1.0 - kb) * cs;
+		f64 gu: 0.0 - 2.0 * kb * (1.0 - kb) / kg * cs;
+		f64 gv: 0.0 - 2.0 * kr * (1.0 - kr) / kg * cs;
+		# R = ys Y + rv V + (-ys yo - rv c0), and so on
+		Gpu.yuv_matrix:0 is ys * t;
+		Gpu.yuv_matrix:1 is 0.0;
+		Gpu.yuv_matrix:2 is rv * t;
+		Gpu.yuv_matrix:3 is 0.0 - ys * yo - rv * c0;
+		Gpu.yuv_matrix:4 is ys * t;
+		Gpu.yuv_matrix:5 is gu * t;
+		Gpu.yuv_matrix:6 is gv * t;
+		Gpu.yuv_matrix:7 is 0.0 - ys * yo - gu * c0 - gv * c0;
+		Gpu.yuv_matrix:8 is ys * t;
+		Gpu.yuv_matrix:9 is bu * t;
+		Gpu.yuv_matrix:10 is 0.0;
+		Gpu.yuv_matrix:11 is 0.0 - ys * yo - bu * c0;
+		# HDR: PQ (transfer characteristics 16) or HLG (18), taken to BT.709's SDR by the shader, its
+		# brightest kept light 1000 nits (a common mastering peak) where HDR's white is 203
+		int transfer: 0;
+		if video.codec is MdMedia.CODEC_AV1
+			transfer is video.av1.transfer_characteristics;
+		;;
+		f64 pq: 0.0;
+		f64 hlg: 0.0;
+		if transfer is 16
+			pq is 1.0;
+		;;
+		elif transfer is 18
+			hlg is 1.0;
+		;;
+		f64 white: 1000.0 / 203.0;
+		Gpu.yuv_matrix:12 is pq;
+		Gpu.yuv_matrix:13 is hlg;
+		Gpu.yuv_matrix:14 is 1.0 / (white - 0.6);
+		Gpu.yuv_matrix:15 is 0.4 / (white - 1.0);
+		# BT.2020 to BT.709, linear (rows R, G and B)
+		Gpu.yuv_matrix:16 is 1.6605;
+		Gpu.yuv_matrix:17 is 0.0 - 0.5876;
+		Gpu.yuv_matrix:18 is 0.0 - 0.0728;
+		Gpu.yuv_matrix:19 is 0.0;
+		Gpu.yuv_matrix:20 is 0.0 - 0.1246;
+		Gpu.yuv_matrix:21 is 1.1329;
+		Gpu.yuv_matrix:22 is 0.0 - 0.0083;
+		Gpu.yuv_matrix:23 is 0.0;
+		Gpu.yuv_matrix:24 is 0.0 - 0.0182;
+		Gpu.yuv_matrix:25 is 0.0 - 0.1006;
+		Gpu.yuv_matrix:26 is 1.1187;
+		Gpu.yuv_matrix:27 is 0.0;
+	[end]
+
+	# The last key frame at or before a time: where decoding starts for it.
+	[KeyBefore: i64 us: 0; : u32]
+		u32 best: 0;
+		while u32 i: 0; i < m.vcount; i++;
+			ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+			if (p.flags & MdMedia.KEY) is not 0 and p.us <= us
+				best is i;
+			;;
+		;;
+	[end: best]
+
+	# The decoder thread: packets in, pictures into free slots, until Close.
+	[DecodeLoop: int unused: 0;]
+		u32 gen: 0;
+		u32 k: 0;
+		i64 drop_before: 0;
+		bln flushed: false;
+		bln at_end: false;
+		while true
+			bln stop: false;
+			bln seek: false;
+			i64 target: 0;
+			int slot: -1;
+			locked frames_lock
+				if quit
+					stop is true;
+				;;
+				elif seek_gen is not gen
+					gen is seek_gen;
+					target is seek_target;
+					seek is true;
+					while int i: 0; i < SLOTS; i++;
+						if slot_state:i is READY
+							slot_state:i is FREE;
+						;;
+					;;
+				;;
+				while int i: 0; i < SLOTS; i++;
+					if slot < 0 and slot_state:i is FREE
+						slot is i;
+					;;
+				;;
+			;;
+			if stop
+				break;
+			;;
+			if seek
+				call video.Reset;
+				k is (KeyBefore: target);
+				drop_before is target - 20000;
+				flushed is false;
+				at_end is false;
+			;;
+			if slot < 0 or at_end
+				call OS.Sleep: 2;
+				continue;
+			;;
+			if not (video.Peek)
+				if k < m.vcount
+					ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+					k++;
+					int r: (video.Decode: p);
+					continue;
+				;;
+				if not flushed
+					call video.Flush;
+					flushed is true;
+					continue;
+				;;
+				at_end is true;
+				locked frames_lock
+					if gen is seek_gen
+						video_eof is true;
+					;;
+				;;
+				continue;
+			;;
+			bln took: (video.Take);
+			if not took or video.us < drop_before
+				continue;
+			;;
+			int w: video.w;
+			int h: video.h;
+			int cw: (w + 1) >> 1;
+			int ch: (h + 1) >> 1;
+			int bits: video.bit_depth;
+			int bps: 1;
+			if bits > 8
+				bps is 2;
+			;;
+			int need: ((w * h + 2 * cw * ch) * bps + 3) / 4;      # (u32s)
+			if slot_room:slot < need
+				ptr<u32> old: slot_pixels:slot;
+				if old is not 0
+					free old;
+				;;
+				slot_pixels:slot is new u32[need];
+				slot_room:slot is need;
+			;;
+			call CopyPlanes: video slot_pixels:slot as ptr<u8> w * bps h cw * bps ch;
+			slot_w:slot is w;
+			slot_h:slot is h;
+			slot_bits:slot is bits;
+			slot_us:slot is video.us;
+			locked frames_lock
+				if gen is seek_gen
+					slot_gen:slot is gen;
+					slot_state:slot is READY;
+				;;
+			;;
+		;;
+	[end]
+}

@@ -1,0 +1,1087 @@
+# PHI Media: a player for video and sound files, written in PHI.
+#
+#   phimedia [file]
+#
+# medialib (from the PHI Code Library) reads the files: MP4 (H.264, AAC), WebM (VP8, Vorbis), Ogg
+# Vorbis, MP3 and WAV. SDL3 gives the window, the input and the sound, and Vulkan draws everything
+# in it: the video, and an interface of quads from one atlas, with text by fontlib and icons by
+# vectorlib.
+#
+#   Space / K       play or pause            Left / Right    back or on 5 s (J / L: 10 s)
+#   Up / Down       volume                   M               mute
+#   F / F11 / double-click   full screen     Esc             leave full screen
+#   O               open a file              R               play again from the start at the end
+#   Home / End      start, end               0 ... 9         0% ... 90% of the way through
+#   Q               quit
+#
+# A file can also be dropped on the window.
+
+use vendor.sdl3;
+use medialib;
+use player.gpu;
+use player.ui;
+use player.play;
+
+phi.PhiMedia:Program
+{
+	const u32 ACCENT: 0xFF5B8CFF;
+	const u32 BACKDROP_TOP: 0xFF17181F;
+	const u32 BACKDROP_BOTTOM: 0xFF0B0B0F;
+
+	# what's under the pointer, or being dragged
+	const int NOTHING: 0;
+	const int SEEK: 1;
+	const int PLAY_BUTTON: 2;
+	const int BACK_BUTTON: 3;
+	const int FORWARD_BUTTON: 4;
+	const int VOLUME_BUTTON: 5;
+	const int VOLUME_SLIDER: 6;
+	const int FULL_BUTTON: 7;
+	const int OPEN_BUTTON: 8;
+	const int LOOP_BUTTON: 9;
+	const int OPEN_BIG: 10;
+	const int CONTROLS: 11;
+
+	const int BARS: 64;
+
+	ptr<SDL_Window> window: 0;
+	bln running: true;
+	f64 s: 1.0;                     # the interface's scale
+	f64 density: 1.0;               # pixels to a window unit
+	ptr<GpuYuv> video_yuv: 0;
+	int w: 0;
+	int h: 0;
+
+	# the pointer
+	f64 mouse_x: -1.0;
+	f64 mouse_y: -1.0;
+	bln mouse_in: false;
+	u64 moved_ms: 0;
+	int hover: 0;
+	int dragging: 0;
+	f64 drag_fraction: 0.0;
+	u64 last_scrub_ms: 0;
+	u64 click_at: 0;                # a click on the picture waiting to be a single one
+	bln cursor_hidden: false;
+
+	# the controls' places, worked out each frame
+	f64 seek_x0: 0.0;
+	f64 seek_x1: 0.0;
+	f64 seek_y: 0.0;
+	f64 row_y: 0.0;
+	f64 bar_top: 0.0;
+	f64 button_r: 0.0;
+	f64 play_x: 0.0;
+	f64 back_x: 0.0;
+	f64 forward_x: 0.0;
+	f64 volume_x: 0.0;
+	f64 slider_x0: 0.0;
+	f64 slider_x1: 0.0;
+	f64 time_x: 0.0;
+	f64 full_x: 0.0;
+	f64 open_x: 0.0;
+	f64 loop_x: 0.0;
+	f64 big_x0: 0.0;
+	f64 big_y0: 0.0;
+	f64 big_x1: 0.0;
+	f64 big_y1: 0.0;
+
+	f64 bar_alpha: 1.0;
+	u64 last_frame_ms: 0;
+	bln dirty: true;
+	u64 frame_ns: 16666666;         # the display's frame time: frames are drawn no faster
+	u64 next_frame_ns: 0;
+
+	# messages
+	str osd: '';
+	u64 osd_until: 0;
+	int flash_icon: -1;
+	u64 flash_at: 0;
+
+	# opening
+	lock open_lock;
+	str pending: '';
+	bln has_pending: false;
+	bln dialog_open: false;
+	bln loading: false;
+	str loading_name: '';
+	SDL_DialogFileFilter filters[2];
+
+	# --shot: a picture of the window, for checking what's drawn
+	int shot_ms: 0;
+	str shot_path: '';
+	i64 shot_seek: -1;
+	bln shot_pause: false;
+	f64 shot_mouse_x: -1.0;
+	f64 shot_mouse_y: -1.0;
+	int shot_w: 0;
+	int shot_h: 0;
+	u64 started_ms: 0;
+
+	f32 levels[64];
+	f32 shown_levels[64];
+	str clock_text: '';
+
+	# ---------------------------------------------------------------- start
+
+	bln named: (SDL.SetAppMetadata: 'PHI Media' '1.0' 'org.phi.media');
+	if not (SDL.Init: SDL.INIT_VIDEO | SDL.INIT_AUDIO)
+		log 'PHI Media: SDL: ' (SDL.GetError) '\n';
+		exit 1;
+	;;
+	window is (SDL.CreateWindow: 'PHI Media' 1280 720 SDL.WINDOW_VULKAN | SDL.WINDOW_RESIZABLE | SDL.WINDOW_HIGH_PIXEL_DENSITY);
+	if window is 0
+		log 'PHI Media: no window: ' (SDL.GetError) '\n';
+		exit 1;
+	;;
+	bln sized: (SDL.SetWindowMinimumSize: window 520 320);
+	s is (SDL.GetWindowDisplayScale: window);
+	if s < 1.0
+		s is 1.0;
+	;;
+	call Gpu.Start: window;
+	Gpu.clear is BACKDROP_BOTTOM;
+	call MediaLib.Start;
+	call Ui.Start: s;
+	video_yuv is (Gpu.NewYuv: 16 16 8 8);
+	filters:0.name is 'Video and sound';
+	filters:0.pattern is 'mp4;m4v;m4a;mov;webm;mkv;mp3;ogg;oga;wav';
+	filters:1.name is 'All files';
+	filters:1.pattern is '*';
+
+	str first: '';
+	first is (OS.Arguments);
+	first is (Options: first);
+	if first.len > 0
+		call Request: first;
+	;;
+	if shot_w > 0 and shot_h > 0
+		bln resized: (SDL.SetWindowSize: window shot_w shot_h);
+	;;
+	started_ms is (SDL.GetTicks);
+
+	SDL_Event event;
+	while running
+		bln busy: (Busy);
+		bln got: false;
+		if busy
+			got is (SDL.PollEvent: addr event);
+		;;
+		else
+			got is (SDL.WaitEventTimeout: addr event 50);
+		;;
+		while got
+			call Handle: event;
+			got is (SDL.PollEvent: addr event);
+		;;
+		call TakeRequest;
+		call Play.Update;
+		call Tick;
+		if (Busy) or dirty
+			call Pace;
+			if (Gpu.BeginFrame)
+				call Draw;
+				bln shoot: shot_ms > 0 and (SDL.GetTicks) - started_ms >= shot_ms as u64;
+				if shoot
+					call Gpu.Capture;
+				;;
+				call Gpu.EndFrame;
+				dirty is false;
+				if shoot
+					call SaveShot;
+				;;
+			;;
+			else
+				call SDL.Delay: 10;
+			;;
+		;;
+	;;
+	call Play.Close;
+	call Gpu.Stop;
+	call SDL.DestroyWindow: window;
+	call SDL.Quit;
+	exit 0;
+
+	# Waits, if need be, so frames come at the display's rate.
+	[Pace]
+		u64 now: (SDL.GetTicksNS);
+		if next_frame_ns > now
+			u64 wait: next_frame_ns - now;
+			if wait < 100000000
+				call SDL.DelayPrecise: wait;
+			;;
+			next_frame_ns is next_frame_ns + frame_ns;
+		;;
+		elif now - next_frame_ns > frame_ns
+			next_frame_ns is now + frame_ns;        # well behind (or the first frame): from now
+		;;
+		else
+			next_frame_ns is next_frame_ns + frame_ns;
+		;;
+	# the display the window is on may have changed
+		ptr<SDL_DisplayMode> mode: (SDL.GetCurrentDisplayMode: (SDL.GetDisplayForWindow: window));
+		if mode is not 0 and mode.refresh_rate > 20.0
+			frame_ns is (1000000000.0 / mode.refresh_rate) as u64;
+		;;
+	[end]
+
+	# Whether frames are to be drawn without waiting for something to happen.
+	[Busy: : bln]
+		if Play.playing or Play.holding or loading or dragging is not NOTHING or shot_ms > 0 return true;
+		u64 now: (SDL.GetTicks);
+		if now < osd_until + 300 or now < flash_at + 700 or click_at is not 0 return true;
+		if bar_alpha > 0.001 and bar_alpha < 0.999 return true;
+		if Play.loaded and Play.has_video and (Play.want_first or not Play.have_picture) return true;
+	[end: false]
+
+	# Options before the file: --shot MS OUT [--seek SECONDS] [--pause] [--mouse X Y] [--size W H] FILE draws for MS
+	# milliseconds, writes the window's pixels to OUT (BGRA, its size in the log) and ends.
+	[Options: ptr<u8> args: 0; : ptr<u8>]
+		int pos: 0;
+		while (Starts: args + pos '--')
+			str word: '';
+			pos is (Word: args pos word);
+			if word is '--shot'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_ms is (Number: number);
+				pos is (Word: args pos shot_path);
+			;;
+			elif word is '--seek'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_seek is (Number: number) as i64 * 1000000;
+			;;
+			elif word is '--pause'
+				shot_pause is true;
+			;;
+			elif word is '--size'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_w is (Number: number);
+				pos is (Word: args pos number);
+				shot_h is (Number: number);
+			;;
+			elif word is '--mouse'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_mouse_x is (Number: number);
+				pos is (Word: args pos number);
+				shot_mouse_y is (Number: number);
+			;;
+		;;
+	[end: args + pos]
+
+	[Starts: ptr<u8> text: 0; ptr<u8> start: 0; : bln]
+		int i: 0;
+		while start:i is not 0
+			if text:i is not start:i return false;
+			i++;
+		;;
+	[end: true]
+
+	# The next word from pos into word: where the one after it starts.
+	[Word: ptr<u8> text: 0; int pos: 0; str word; : int]
+		word is '';
+		while text:pos is not 0 and text:pos is not ' '
+			word++ text:pos as chr;
+			pos++;
+		;;
+		while text:pos is ' '
+			pos++;
+		;;
+	[end: pos]
+
+	[Number: ptr<u8> text: 0; : int]
+		int n: 0;
+		int i: 0;
+		while text:i >= '0' and text:i <= '9'
+			n is n * 10 + (text:i - '0');
+			i++;
+		;;
+	[end: n]
+
+	[SaveShot]
+		ptr<u8> pixels: (Gpu.Captured);
+		if pixels is 0
+			log 'PHI Media: no picture was taken\n';
+			exit 1;
+		;;
+		int wrote: (OS.WriteFile: shot_path pixels Gpu.capture_w * Gpu.capture_h * 4);
+		log 'shot ' Gpu.capture_w 'x' Gpu.capture_h ' format ' Gpu.format ' clock ' (Play.Clock) ' shown ' Play.shown_us ' frames ' Play.frames_shown ' skipped ' Play.frames_skipped ' step ' Play.biggest_step ' long ' Play.long_steps ' latency ' Play.latency_us '\n';
+		running is false;
+		shot_ms is 0;
+	[end]
+
+	# ---------------------------------------------------------------- opening files
+
+	[Request: ptr<u8> file: 0;]
+		locked open_lock
+			pending is file;
+			has_pending is true;
+		;;
+	[end]
+
+	[TakeRequest]
+		bln take: false;
+		str file: '';
+		locked open_lock
+			if has_pending
+				file is pending;
+				has_pending is false;
+				take is true;
+			;;
+		;;
+		if not take return;
+		if not loading
+			# a frame that says so first, as reading a big file takes a moment
+			loading is true;
+			loading_name is (Play.BaseName: file);
+			call Request: file;
+			dirty is true;
+			return;
+		;;
+		loading is false;
+		if (Play.Open: file)
+			str title: '';
+			title is Play.name ' — PHI Media';
+			bln titled: (SDL.SetWindowTitle: window title);
+			call Play.SetVolume: Play.volume;
+			moved_ms is (SDL.GetTicks);
+			if shot_seek >= 0
+				call Play.Seek: shot_seek;
+			;;
+			if shot_pause
+				call Play.Pause;
+			;;
+		;;
+		else
+			bln titled: (SDL.SetWindowTitle: window 'PHI Media');
+			log 'PHI Media: ' Play.error '\n';
+		;;
+		dirty is true;
+	[end]
+
+	[OpenDialog]
+		if dialog_open return;
+		dialog_open is true;
+		call SDL.ShowOpenFileDialog: addr foreign Chosen 0 window addr filters 2 0 false;
+	[end]
+
+	# SDL calls this when the dialog closes (perhaps on a thread of its own).
+	[Chosen: ptr<u8> data: 0; ptr<ptr<u8>> files: 0; int filter: 0;]
+		dialog_open is false;
+		if files is 0 return;
+		ptr<u8> file: files:0;
+		if file is 0 return;
+		call Request: file;
+	[end]
+
+	# ---------------------------------------------------------------- input
+
+	[Handle: SDL_Event e;]
+		dirty is true;
+		u32 kind: e.type;
+		if kind is SDL.EVENT_QUIT
+			running is false;
+		;;
+		elif kind is SDL.EVENT_WINDOW_PIXEL_SIZE_CHANGED or kind is SDL.EVENT_WINDOW_RESIZED
+			call Gpu.Resized;
+		;;
+		elif kind is SDL.EVENT_KEY_DOWN
+			ptr<SDL_KeyboardEvent> key: addr e as ptr<SDL_KeyboardEvent>;
+			call Key: key.key key.mod key.repeat;
+		;;
+		elif kind is SDL.EVENT_MOUSE_MOTION
+			ptr<SDL_MouseMotionEvent> motion: addr e as ptr<SDL_MouseMotionEvent>;
+			call Moved: motion.x * density motion.y * density;
+		;;
+		elif kind is SDL.EVENT_MOUSE_BUTTON_DOWN
+			ptr<SDL_MouseButtonEvent> button: addr e as ptr<SDL_MouseButtonEvent>;
+			call Moved: button.x * density button.y * density;
+			if button.button is SDL.BUTTON_LEFT
+				call Press: button.clicks;
+			;;
+		;;
+		elif kind is SDL.EVENT_MOUSE_BUTTON_UP
+			ptr<SDL_MouseButtonEvent> up: addr e as ptr<SDL_MouseButtonEvent>;
+			if up.button is SDL.BUTTON_LEFT
+				call Release;
+			;;
+		;;
+		elif kind is SDL.EVENT_MOUSE_WHEEL
+			ptr<SDL_MouseWheelEvent> wheel: addr e as ptr<SDL_MouseWheelEvent>;
+			f64 turn: wheel.y;
+			if wheel.direction is 1
+				turn is 0.0 - turn;
+			;;
+			if turn > 0.0
+				call Volume: 0.05;
+			;;
+			elif turn < 0.0
+				call Volume: -0.05;
+			;;
+		;;
+		elif kind is SDL.EVENT_WINDOW_MOUSE_LEAVE
+			mouse_in is false;
+			hover is NOTHING;
+		;;
+		elif kind is SDL.EVENT_DROP_FILE
+			ptr<SDL_DropEvent> drop: addr e as ptr<SDL_DropEvent>;
+			if drop.data is not 0
+				call Request: drop.data;
+			;;
+		;;
+	[end]
+
+	[Key: u32 key: 0; u16 mods: 0; bln again: false;]
+		bln ctrl: (mods & SDL.KMOD_CTRL) is not 0;
+		bln shift: (mods & SDL.KMOD_SHIFT) is not 0;
+		moved_ms is (SDL.GetTicks);
+		if key is SDL.SDLK_SPACE or key is SDL.SDLK_K
+			if not again
+				call TogglePlay;
+			;;
+		;;
+		elif key is SDL.SDLK_LEFT
+			if shift
+				call SeekBy: -1000000;
+			;;
+			else
+				call SeekBy: -5000000;
+			;;
+		;;
+		elif key is SDL.SDLK_RIGHT
+			if shift
+				call SeekBy: 1000000;
+			;;
+			else
+				call SeekBy: 5000000;
+			;;
+		;;
+		elif key is SDL.SDLK_J
+			call SeekBy: -10000000;
+		;;
+		elif key is SDL.SDLK_L
+			call SeekBy: 10000000;
+		;;
+		elif key is SDL.SDLK_UP
+			call Volume: 0.05;
+		;;
+		elif key is SDL.SDLK_DOWN
+			call Volume: -0.05;
+		;;
+		elif key is SDL.SDLK_M
+			call Mute;
+		;;
+		elif key is SDL.SDLK_F or key is SDL.SDLK_F11
+			if not again
+				call ToggleFullscreen;
+			;;
+		;;
+		elif key is SDL.SDLK_ESCAPE
+			if (Fullscreen)
+				call ToggleFullscreen;
+			;;
+		;;
+		elif key is SDL.SDLK_O
+			call OpenDialog;
+		;;
+		elif key is SDL.SDLK_Q or (ctrl and key is SDL.SDLK_W)
+			running is false;
+		;;
+		elif key is SDL.SDLK_R
+			call ToggleLoop;
+		;;
+		elif key is SDL.SDLK_HOME
+			call SeekTo: 0;
+		;;
+		elif key is SDL.SDLK_END
+			if Play.duration_us > 1000000
+				call SeekTo: Play.duration_us - 1000000;
+			;;
+		;;
+		elif key >= SDL.SDLK_0 and key <= SDL.SDLK_9
+			if Play.duration_us > 0
+				i64 tenths: (key - SDL.SDLK_0) as i64;
+				call SeekTo: Play.duration_us * tenths / 10;
+			;;
+		;;
+	[end]
+
+	[Moved: f64 x: 0.0; f64 y: 0.0;]
+		if x is not mouse_x or y is not mouse_y
+			moved_ms is (SDL.GetTicks);
+		;;
+		mouse_x is x;
+		mouse_y is y;
+		mouse_in is true;
+		if dragging is SEEK
+			drag_fraction is (Fraction: x seek_x0 seek_x1);
+			u64 now: (SDL.GetTicks);
+			if now - last_scrub_ms > 120
+				call Play.Seek: ((Play.duration_us as f64) * drag_fraction) as i64;
+				last_scrub_ms is now;
+			;;
+		;;
+		elif dragging is VOLUME_SLIDER
+			call Play.SetVolume: (Fraction: x slider_x0 slider_x1);
+			call Say: ('Volume ' (Play.volume * 100.0 + 0.5) as int '%');
+		;;
+		hover is (Under: x y);
+	[end]
+
+	[Fraction: f64 x: 0.0; f64 x0: 0.0; f64 x1: 1.0; : f64]
+		if x1 <= x0 return 0.0;
+		f64 f: (x - x0) / (x1 - x0);
+		if f < 0.0 return 0.0;
+		if f > 1.0 return 1.0;
+	[end: f]
+
+	[Press: u8 clicks: 1;]
+		int what: (Under: mouse_x mouse_y);
+		when what
+			is SEEK
+				if Play.loaded and Play.duration_us > 0
+					dragging is SEEK;
+					drag_fraction is (Fraction: mouse_x seek_x0 seek_x1);
+					call Play.Seek: ((Play.duration_us as f64) * drag_fraction) as i64;
+					last_scrub_ms is (SDL.GetTicks);
+				;;
+			;;
+			is VOLUME_SLIDER
+				dragging is VOLUME_SLIDER;
+				call Play.SetVolume: (Fraction: mouse_x slider_x0 slider_x1);
+				call Say: ('Volume ' (Play.volume * 100.0 + 0.5) as int '%');
+			;;
+			is PLAY_BUTTON
+				call TogglePlay;
+			;;
+			is BACK_BUTTON
+				call SeekBy: -10000000;
+			;;
+			is FORWARD_BUTTON
+				call SeekBy: 10000000;
+			;;
+			is VOLUME_BUTTON
+				call Mute;
+			;;
+			is FULL_BUTTON
+				call ToggleFullscreen;
+			;;
+			is OPEN_BUTTON OPEN_BIG
+				call OpenDialog;
+			;;
+			is LOOP_BUTTON
+				call ToggleLoop;
+			;;
+			is CONTROLS
+			;;
+			else
+				# on the picture: one click plays or pauses, two make it full screen
+				if Play.loaded
+					if clicks >= 2
+						click_at is 0;
+						call ToggleFullscreen;
+					;;
+					else
+						click_at is (SDL.GetTicks);
+					;;
+				;;
+			;;
+		;;
+	[end]
+
+	[Release]
+		if dragging is SEEK
+			call Play.Seek: ((Play.duration_us as f64) * drag_fraction) as i64;
+		;;
+		dragging is NOTHING;
+	[end]
+
+	# What's at (x, y).
+	[Under: f64 x: 0.0; f64 y: 0.0; : int]
+		if not Play.loaded
+			if x >= big_x0 and x <= big_x1 and y >= big_y0 and y <= big_y1 return OPEN_BIG;
+		;;
+		if bar_alpha < 0.05 and Play.loaded return NOTHING;
+		if y < bar_top return NOTHING;
+		if Play.loaded and Play.duration_us > 0 and x >= seek_x0 - 6.0 * s and x <= seek_x1 + 6.0 * s
+			if y >= seek_y - 10.0 * s and y <= seek_y + 10.0 * s return SEEK;
+		;;
+		f64 r: button_r;
+		if (y - row_y) * (y - row_y) <= r * r * 1.4
+			if (Near: x play_x r) return PLAY_BUTTON;
+			if (Near: x back_x r) return BACK_BUTTON;
+			if (Near: x forward_x r) return FORWARD_BUTTON;
+			if (Near: x volume_x r) return VOLUME_BUTTON;
+			if (Near: x full_x r) return FULL_BUTTON;
+			if (Near: x open_x r) return OPEN_BUTTON;
+			if (Near: x loop_x r) return LOOP_BUTTON;
+			if x >= slider_x0 - 6.0 * s and x <= slider_x1 + 6.0 * s return VOLUME_SLIDER;
+		;;
+	[end: CONTROLS]
+
+	[Near: f64 x: 0.0; f64 cx: 0.0; f64 r: 0.0; : bln]
+	[end: x >= cx - r and x <= cx + r]
+
+	# ---------------------------------------------------------------- actions
+
+	[TogglePlay]
+		if not Play.loaded
+			call OpenDialog;
+			return;
+		;;
+		call Play.Toggle;
+		if Play.playing or Play.holding
+			flash_icon is Ui.BIG_PLAY;
+		;;
+		else
+			flash_icon is Ui.BIG_PAUSE;
+		;;
+		flash_at is (SDL.GetTicks);
+	[end]
+
+	[SeekBy: i64 us: 0;]
+		if not Play.loaded return;
+		i64 to: (Play.Clock) + us;
+		call SeekTo: to;
+	[end]
+
+	[SeekTo: i64 us: 0;]
+		if not Play.loaded return;
+		call Play.Seek: us;
+		str stamp: '';
+		call TimeText: (Play.Clock) stamp;
+		call Say: stamp;
+	[end]
+
+	[Volume: f64 by: 0.0;]
+		call Play.SetVolume: Play.volume + by;
+		call Say: ('Volume ' (Play.volume * 100.0 + 0.5) as int '%');
+	[end]
+
+	[Mute]
+		call Play.ToggleMute;
+		if Play.muted
+			call Say: 'Muted';
+		;;
+		else
+			call Say: ('Volume ' (Play.volume * 100.0 + 0.5) as int '%');
+		;;
+	[end]
+
+	[ToggleLoop]
+		Play.looping is not Play.looping;
+		if Play.looping
+			call Say: 'Repeat on';
+		;;
+		else
+			call Say: 'Repeat off';
+		;;
+	[end]
+
+	[Fullscreen: : bln]
+	[end: ((SDL.GetWindowFlags: window) & SDL.WINDOW_FULLSCREEN) is not 0]
+
+	[ToggleFullscreen]
+		bln ok: (SDL.SetWindowFullscreen: window not (Fullscreen));
+	[end]
+
+	[Say: ptr<u8> text: 0;]
+		osd is text;
+		osd_until is (SDL.GetTicks) + 1300;
+	[end]
+
+	[TimeText: i64 us: 0; str target;]
+		if us < 0
+			us is 0;
+		;;
+		i64 total: us / 1000000;
+		i64 hours: total / 3600;
+		i64 minutes: (total / 60) % 60;
+		i64 seconds: total % 60;
+		target is '';
+		if hours > 0
+			target++ hours ':';
+			if minutes < 10
+				target++ '0';
+			;;
+		;;
+		target++ minutes ':';
+		if seconds < 10
+			target++ '0';
+		;;
+		target++ seconds;
+	[end]
+
+	# Each frame: a waiting single click acted on, the controls shown or hidden, the cursor too.
+	[Tick]
+		u64 now: (SDL.GetTicks);
+		f64 dt: (now - last_frame_ms) as f64 / 1000.0;
+		if dt > 0.1
+			dt is 0.1;
+		;;
+		last_frame_ms is now;
+		if shot_mouse_x >= 0.0
+			call Moved: shot_mouse_x shot_mouse_y;
+			moved_ms is now;
+		;;
+		if click_at is not 0 and now - click_at > 280
+			click_at is 0;
+			call TogglePlay;
+		;;
+		w is Gpu.width;
+		h is Gpu.height;
+		int ww: 0;
+		int wh: 0;
+		bln asked: (SDL.GetWindowSize: window addr ww addr wh);
+		if ww > 0
+			density is (w as f64) / (ww as f64);
+		;;
+		bln show: true;
+		if Play.loaded and Play.has_video and (Play.playing or Play.holding) and dragging is NOTHING
+			show is now - moved_ms < 2500 or (mouse_in and mouse_y >= bar_top and hover is not NOTHING);
+		;;
+		f64 target: 0.0;
+		if show
+			target is 1.0;
+		;;
+		if bar_alpha < target
+			bar_alpha is bar_alpha + dt * 6.0;
+			if bar_alpha > target
+				bar_alpha is target;
+			;;
+		;;
+		elif bar_alpha > target
+			bar_alpha is bar_alpha - dt * 3.0;
+			if bar_alpha < target
+				bar_alpha is target;
+			;;
+		;;
+		bln hide: not show and (Fullscreen) and bar_alpha <= 0.0;
+		if hide and not cursor_hidden
+			bln hid: (SDL.HideCursor);
+			cursor_hidden is true;
+		;;
+		elif not hide and cursor_hidden
+			bln shown: (SDL.ShowCursor);
+			cursor_hidden is false;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- drawing
+
+	[Draw]
+		call Layout;
+		bln fresh: (Play.Present: video_yuv);
+		if not Play.loaded
+			call DrawEmpty;
+		;;
+		elif Play.has_video
+			call DrawVideo;
+		;;
+		else
+			call DrawSound;
+		;;
+		if Play.loaded
+			call DrawTop;
+			call DrawControls;
+		;;
+		call DrawFlash;
+		call DrawOsd;
+	[end]
+
+	[Layout]
+		f64 m: 20.0 * s;
+		button_r is 19.0 * s;
+		bar_top is h - 104.0 * s;
+		seek_y is h - 66.0 * s;
+		row_y is h - 30.0 * s;
+		seek_x0 is m;
+		seek_x1 is w - m;
+		play_x is m + button_r - 4.0 * s;
+		back_x is play_x + button_r * 2.0 + 4.0 * s;
+		forward_x is back_x + button_r * 2.0;
+		volume_x is forward_x + button_r * 2.0 + 6.0 * s;
+		slider_x0 is volume_x + button_r + 2.0 * s;
+		slider_x1 is slider_x0 + 84.0 * s;
+		time_x is slider_x1 + 20.0 * s;
+		full_x is w - m - button_r + 4.0 * s;
+		open_x is full_x - button_r * 2.0;
+		loop_x is open_x - button_r * 2.0;
+	[end]
+
+	[DrawBackdrop]
+		call Ui.Fade: 0 0 w h BACKDROP_TOP BACKDROP_BOTTOM;
+	[end]
+
+	[DrawVideo]
+		if not Play.have_picture
+			call Ui.TextCentred: Ui.BODY w / 2.0 h / 2.0 'Loading…' 0x99FFFFFF;
+			return;
+		;;
+		f64 vw: video_yuv.y.w;
+		f64 vh: video_yuv.y.h;
+		f64 fit: w / vw;
+		if h / vh < fit
+			fit is h / vh;
+		;;
+		f64 dw: vw * fit;
+		f64 dh: vh * fit;
+		f64 x0: (Float.Round: (w - dw) / 2.0);
+		f64 y0: (Float.Round: (h - dh) / 2.0);
+		call Gpu.QuadYuv: video_yuv x0 y0 x0 + dw y0 + dh;
+	[end]
+
+	[DrawSound]
+		call DrawBackdrop;
+		f64 cx: w / 2.0;
+		f64 card: 180.0 * s;
+		f64 room: h - 104.0 * s - 150.0 * s;
+		if room < card + 40.0 * s
+			card is room - 40.0 * s;
+		;;
+		if card < 60.0 * s
+			card is 60.0 * s;
+		;;
+		f64 top: (h - 104.0 * s - card - 120.0 * s) / 2.0;
+		if top < 70.0 * s
+			top is 70.0 * s;
+		;;
+		f64 cy: top + card / 2.0;
+		# a glow behind the card that breathes with the sound
+		call Play.Levels: addr levels BARS 33333;
+		f64 loud: 0.0;
+		while int i: BARS - 6; i < BARS; i++;
+			loud is loud + levels:i;
+		;;
+		loud is loud / 6.0;
+		call Ui.Circle: cx cy card * (0.80 + loud * 0.25) (Ui.Alpha: ACCENT 0.035 + loud * 0.05);
+		call Ui.Circle: cx cy card * (0.66 + loud * 0.15) (Ui.Alpha: ACCENT 0.05 + loud * 0.07);
+		call Ui.RoundRect: cx - card / 2.0 cy - card / 2.0 cx + card / 2.0 cy + card / 2.0 22.0 * s 0xFF262935;
+		call Ui.RoundRect: cx - card / 2.0 + 1.0 cy - card / 2.0 + 1.0 cx + card / 2.0 - 1.0 cy + card / 2.0 - 1.0 21.0 * s 0xFF1E2029;
+		f64 note: Ui.big_px;
+		if note > card * 0.6
+			note is card * 0.6;
+		;;
+		call Ui.Icon: Ui.BIG_NOTE cx cy note ACCENT;
+		f64 y: cy + card / 2.0 + 44.0 * s;
+		int most: w - (80.0 * s) as int;
+		call Ui.TextCentred: Ui.LARGE cx y Play.name 0xFFF2F2F5 most;
+		call Ui.TextCentred: Ui.SMALL cx y + 24.0 * s Play.about 0x99FFFFFF most;
+		# the sound, as bars: each how loud a thirtieth of a second was, the newest on the right
+		f64 bars_w: 560.0 * s;
+		if bars_w > w - 80.0 * s
+			bars_w is w - 80.0 * s;
+		;;
+		f64 step: bars_w / BARS;
+		f64 bar: step * 0.55;
+		f64 mid: y + 70.0 * s;
+		f64 tall: 34.0 * s;
+		if mid + tall > bar_top
+			mid is bar_top - tall;
+		;;
+		while int i: 0; i < BARS; i++;
+			f64 target: levels:i;
+			f64 now: shown_levels:i;
+			now is now + (target - now) * 0.5;
+			shown_levels:i is now;
+			f64 half: 1.5 * s + tall * now;
+			f64 x: cx - bars_w / 2.0 + i * step + (step - bar) / 2.0;
+			f64 fade: 0.35 + 0.65 * ((i + 1) as f64 / BARS);
+			call Ui.RoundRect: x mid - half x + bar mid + half bar / 2.0 (Ui.Alpha: ACCENT fade);
+		;;
+	[end]
+
+	[DrawEmpty]
+		call DrawBackdrop;
+		f64 cx: w / 2.0;
+		f64 cy: h / 2.0 - 40.0 * s;
+		call Ui.Circle: cx cy - 40.0 * s 76.0 * s (Ui.Alpha: ACCENT 0.10);
+		call Ui.Icon: Ui.BIG_FILM cx cy - 40.0 * s 0.0 ACCENT;
+		call Ui.TextCentred: Ui.TITLE cx cy + 70.0 * s 'PHI Media' 0xFFF2F2F5;
+		if loading
+			call Ui.TextCentred: Ui.BODY cx cy + 104.0 * s ('Opening ' loading_name '…') 0xB0FFFFFF w - (60.0 * s) as int;
+			big_x0 is 0.0;
+			big_x1 is 0.0;
+			return;
+		;;
+		call Ui.TextCentred: Ui.BODY cx cy + 104.0 * s 'Drop a video or sound file here, or open one' 0xA0FFFFFF w - (60.0 * s) as int;
+		# the open button
+		f64 bw: (Ui.Measure: Ui.BODY 'Open a file') + 64.0 * s;
+		f64 bh: 42.0 * s;
+		big_x0 is cx - bw / 2.0;
+		big_x1 is cx + bw / 2.0;
+		big_y0 is cy + 130.0 * s;
+		big_y1 is big_y0 + bh;
+		u32 fill: ACCENT;
+		if hover is OPEN_BIG
+			fill is 0xFF7AA2FF;
+		;;
+		call Ui.RoundRect: big_x0 big_y0 big_x1 big_y1 bh / 2.0 fill;
+		call Ui.Icon: Ui.OPEN big_x0 + 26.0 * s big_y0 + bh / 2.0 20.0 * s 0xFFFFFFFF;
+		call Ui.Text: Ui.BODY big_x0 + 42.0 * s big_y0 + bh / 2.0 + 5.0 * s 'Open a file' 0xFFFFFFFF;
+		if Play.error.len > 0
+			call Ui.TextCentred: Ui.BODY cx big_y1 + 40.0 * s Play.error 0xFFFF7070 w - (60.0 * s) as int;
+		;;
+		call Ui.TextCentred: Ui.SMALL cx h - 28.0 * s 'Space play/pause  ·  Left/Right seek  ·  Up/Down volume  ·  F full screen  ·  O open' 0x66FFFFFF w - (40.0 * s) as int;
+	[end]
+
+	[DrawTop]
+		if bar_alpha <= 0.0 or not Play.has_video return;
+		f64 a: bar_alpha;
+		call Ui.Fade: 0 0 w 90.0 * s (Ui.Alpha: 0xA0000000 a) 0x00000000;
+		int most: w - (40.0 * s) as int;
+		call Ui.Text: Ui.LARGE 20.0 * s 36.0 * s Play.name (Ui.Alpha: 0xFFFFFFFF a) most;
+		call Ui.Text: Ui.SMALL 20.0 * s 58.0 * s Play.about (Ui.Alpha: 0x99FFFFFF a) most;
+	[end]
+
+	[DrawControls]
+		f64 a: bar_alpha;
+		if a <= 0.0 return;
+		call Ui.Fade: 0 bar_top w h 0x00000000 (Ui.Alpha: 0xD0000000 a);
+		# the seek bar
+		i64 now: (Play.Clock);
+		f64 f: 0.0;
+		if Play.duration_us > 0
+			f is (now as f64) / (Play.duration_us as f64);
+		;;
+		if dragging is SEEK
+			f is drag_fraction;
+		;;
+		if f > 1.0
+			f is 1.0;
+		;;
+		bln over: hover is SEEK or dragging is SEEK;
+		f64 thick: 2.0 * s;
+		if over
+			thick is 3.0 * s;
+		;;
+		f64 x: seek_x0 + (seek_x1 - seek_x0) * f;
+		call Ui.RoundRect: seek_x0 seek_y - thick seek_x1 seek_y + thick thick (Ui.Alpha: 0x40FFFFFF a);
+		if over and dragging is not SEEK
+			call Ui.RoundRect: seek_x0 seek_y - thick mouse_x seek_y + thick thick (Ui.Alpha: 0x30FFFFFF a);
+		;;
+		call Ui.RoundRect: seek_x0 seek_y - thick x seek_y + thick thick (Ui.Alpha: ACCENT a);
+		f64 knob: 5.0 * s;
+		if over
+			knob is 7.5 * s;
+		;;
+		call Ui.Circle: x seek_y knob (Ui.Alpha: 0xFFFFFFFF a);
+		if over and Play.duration_us > 0
+			f64 along: (Fraction: mouse_x seek_x0 seek_x1);
+			if dragging is SEEK
+				along is drag_fraction;
+			;;
+			str label: '';
+			call TimeText: ((Play.duration_us as f64) * along) as i64 label;
+			f64 lw: (Ui.Measure: Ui.SMALL label) + 16.0 * s;
+			f64 lx: seek_x0 + (seek_x1 - seek_x0) * along - lw / 2.0;
+			if lx < 4.0 * s
+				lx is 4.0 * s;
+			;;
+			if lx + lw > w - 4.0 * s
+				lx is w - 4.0 * s - lw;
+			;;
+			f64 ly: seek_y - 38.0 * s;
+			call Ui.RoundRect: lx ly lx + lw ly + 24.0 * s 6.0 * s (Ui.Alpha: 0xE0202128 a);
+			call Ui.Text: Ui.SMALL lx + 8.0 * s ly + 16.5 * s label (Ui.Alpha: 0xFFFFFFFF a);
+		;;
+		# the buttons
+		int play_icon: Ui.PLAY;
+		if Play.playing or Play.holding
+			play_icon is Ui.PAUSE;
+		;;
+		call Button: PLAY_BUTTON play_x play_icon a false;
+		call Button: BACK_BUTTON back_x Ui.BACK a false;
+		call Button: FORWARD_BUTTON forward_x Ui.FORWARD a false;
+		int volume_icon: Ui.VOLUME;
+		if Play.muted or Play.volume <= 0.0
+			volume_icon is Ui.MUTED;
+		;;
+		elif Play.volume < 0.5
+			volume_icon is Ui.VOLUME_LOW;
+		;;
+		call Button: VOLUME_BUTTON volume_x volume_icon a false;
+		# the volume slider
+		f64 v: Play.volume;
+		if Play.muted
+			v is 0.0;
+		;;
+		f64 vx: slider_x0 + (slider_x1 - slider_x0) * v;
+		f64 vt: 2.0 * s;
+		call Ui.RoundRect: slider_x0 row_y - vt slider_x1 row_y + vt vt (Ui.Alpha: 0x40FFFFFF a);
+		call Ui.RoundRect: slider_x0 row_y - vt vx row_y + vt vt (Ui.Alpha: 0xFFFFFFFF a);
+		f64 vk: 5.0 * s;
+		if hover is VOLUME_SLIDER or dragging is VOLUME_SLIDER
+			vk is 6.5 * s;
+		;;
+		call Ui.Circle: vx row_y vk (Ui.Alpha: 0xFFFFFFFF a);
+		# the time
+		str shown: '';
+		call TimeText: now shown;
+		if Play.duration_us > 0
+			str total: '';
+			call TimeText: Play.duration_us total;
+			shown++ '  /  ' total;
+		;;
+		call Ui.Text: Ui.BODY time_x row_y + 5.0 * s shown (Ui.Alpha: 0xFFE8E8EC a);
+		# on the right
+		int screen_icon: Ui.FULLSCREEN;
+		if (Fullscreen)
+			screen_icon is Ui.WINDOWED;
+		;;
+		call Button: FULL_BUTTON full_x screen_icon a false;
+		call Button: OPEN_BUTTON open_x Ui.OPEN a false;
+		call Button: LOOP_BUTTON loop_x Ui.LOOP a Play.looping;
+	[end]
+
+	[Button: int id: 0; f64 x: 0.0; int icon: 0; f64 a: 1.0; bln lit: false;]
+		u32 colour: 0xFFE8E8EC;
+		if hover is id
+			call Ui.Circle: x row_y button_r (Ui.Alpha: 0x26FFFFFF a);
+			colour is 0xFFFFFFFF;
+		;;
+		if lit
+			colour is ACCENT;
+		;;
+		elif id is LOOP_BUTTON
+			colour is 0x80E8E8EC;
+			if hover is id
+				colour is 0xFFE8E8EC;
+			;;
+		;;
+		call Ui.Icon: icon x row_y 0.0 (Ui.Alpha: colour a);
+	[end]
+
+	# The big icon that comes and goes in the middle when playing starts or stops.
+	[DrawFlash]
+		if flash_icon < 0 return;
+		u64 now: (SDL.GetTicks);
+		f64 t: (now - flash_at) as f64 / 650.0;
+		if t >= 1.0
+			flash_icon is -1;
+			return;
+		;;
+		f64 a: 1.0 - t;
+		f64 grow: 1.0 + t * 0.35;
+		f64 r: 48.0 * s * grow;
+		call Ui.Circle: w / 2.0 h / 2.0 r (Ui.Alpha: 0x99000000 a);
+		call Ui.Icon: flash_icon w / 2.0 h / 2.0 r * 0.9 (Ui.Alpha: 0xFFFFFFFF a);
+	[end]
+
+	[DrawOsd]
+		u64 now: (SDL.GetTicks);
+		if now >= osd_until + 300 return;
+		f64 a: 1.0;
+		if now > osd_until
+			a is 1.0 - (now - osd_until) as f64 / 300.0;
+		;;
+		f64 tw: (Ui.Measure: Ui.BODY osd) + 28.0 * s;
+		f64 x1: w - 20.0 * s;
+		f64 y0: 20.0 * s;
+		call Ui.RoundRect: x1 - tw y0 x1 y0 + 36.0 * s 18.0 * s (Ui.Alpha: 0xCC17181F a);
+		call Ui.Text: Ui.BODY x1 - tw + 14.0 * s y0 + 23.0 * s osd (Ui.Alpha: 0xFFFFFFFF a);
+	[end]
+}

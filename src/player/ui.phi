@@ -1,0 +1,511 @@
+# PHI Media's drawing kit: the atlas every interface quad samples, and shapes, icons and text on it.
+#
+# The atlas is one texture. A white square in its corner gives flat colour; circles of a few sizes
+# give round ends and corners; icons are drawn into it once by vectorlib from path data; and glyphs
+# are drawn into it by fontlib as text first needs them. All of it is white with coverage in alpha,
+# so a quad's colour is the colour drawn.
+#
+#   call Ui.Start: scale;
+#   call Ui.Rect: x0 y0 x1 y1 0xFF202020;
+#   call Ui.RoundRect: x0 y0 x1 y1 radius 0xCC000000;
+#   call Ui.Icon: Ui.PLAY cx cy size 0xFFFFFFFF;
+#   int w: (Ui.Text: Ui.BODY x baseline 'hello' 0xFFFFFFFF);
+
+use vendor.sdl3;
+use fontlib;
+use vectorlib;
+use data.map;
+use user.utf8;
+use memory.mem;
+use player.gpu;
+
+struct.UiGlyph
+{
+	int x;
+	int y;
+	int w;
+	int h;
+	int left;
+	int top;
+	int advance;            # 64ths of a pixel
+}
+
+phi.Ui:Library
+{
+	const int ATLAS: 1024;
+
+	# fonts
+	const int SMALL: 0;
+	const int BODY: 1;
+	const int LARGE: 2;
+	const int TITLE: 3;
+	const int FONTS: 4;
+
+	# icons
+	const int PLAY: 0;
+	const int PAUSE: 1;
+	const int BACK: 2;
+	const int FORWARD: 3;
+	const int VOLUME: 4;
+	const int VOLUME_LOW: 5;
+	const int MUTED: 6;
+	const int FULLSCREEN: 7;
+	const int WINDOWED: 8;
+	const int OPEN: 9;
+	const int LOOP: 10;
+	const int NOTE: 11;
+	const int FILM: 12;
+	const int BIG_PLAY: 13;
+	const int BIG_PAUSE: 14;
+	const int BIG_NOTE: 15;
+	const int BIG_FILM: 16;
+	const int ICONS: 17;
+
+	f64 scale: 1.0;
+	ptr<GpuTexture> atlas: 0;
+	f32 white_u: 0.0;
+	f32 white_v: 0.0;
+
+	# shelves the atlas is filled by
+	int shelf_x: 0;
+	int shelf_y: 0;
+	int shelf_h: 0;
+	bln full: false;
+
+	# circles of 8, 16, 32, 64 and 128 pixels across
+	int circle_x[5];
+	int circle_y[5];
+	int circle_d[5];
+
+	# icons: the small ones drawn at icon_px, the big ones at big_px
+	int icon_px: 24;
+	int big_px: 96;
+	int icon_x[17];
+	int icon_y[17];
+	int icon_size[17];
+
+	# fonts
+	bln have_font: false;
+	ptr<u8> font_bytes: 0;
+	ptr<u8> fallback_bytes: 0;
+	ptr<FntFace> regular: 0;
+	ptr<FntFace> strong: 0;
+	ptr<FntFace> fallback: 0;
+	ptr<FntSize> sizes[4];
+	ptr<FntSize> fallback_sizes[4];
+	int ascent[4];
+	int line[4];
+	UiGlyph glyphs[6000];
+	int glyph_count: 0;
+	new Map<u32 int> glyph_map;
+
+	[Start: f64 display_scale: 1.0;]
+		scale is display_scale;
+		if scale < 1.0
+			scale is 1.0;
+		;;
+		call FontLib.Start;
+		call VectorLib.Start;
+		atlas is (Gpu.NewTexture: ATLAS ATLAS);
+		call Mem.Fill: atlas.pixels as ptr<u8> 0 (ATLAS * ATLAS * 4) as u32;
+		# the white square: 4 by 4, sampled at its middle
+		int wx: 0;
+		int wy: 0;
+		call Place: 4 4 addr wx addr wy;
+		while int y: 0; y < 4; y++;
+			while int x: 0; x < 4; x++;
+				atlas.pixels:((wy + y) * ATLAS + wx + x) is 0xFFFFFFFF;
+			;;
+		;;
+		white_u is (wx + 2) as f32 / ATLAS;
+		white_v is (wy + 2) as f32 / ATLAS;
+		call MakeCircles;
+		call MakeIcons;
+		call LoadFonts;
+		call Gpu.Changed: atlas;
+	[end]
+
+	# Room in the atlas for w by h pixels (and a pixel round it): where, in x and y.
+	[Place: int w: 0; int h: 0; ptr<int> x: 0; ptr<int> y: 0; : bln]
+		if shelf_x + w + 1 > ATLAS
+			shelf_x is 0;
+			shelf_y is shelf_y + shelf_h + 1;
+			shelf_h is 0;
+		;;
+		if shelf_y + h + 1 > ATLAS or w + 1 > ATLAS
+			full is true;
+			x:0 is 0;
+			y:0 is 0;
+			return false;
+		;;
+		x:0 is shelf_x + 1;
+		y:0 is shelf_y + 1;
+		shelf_x is shelf_x + w + 1;
+		if h + 1 > shelf_h
+			shelf_h is h + 1;
+		;;
+	[end: true]
+
+	# A canvas on part of the atlas.
+	[Canvas: VgCanvas c; int x: 0; int y: 0; int w: 0; int h: 0;]
+		ptr<u32> corner: atlas.pixels + ((y * ATLAS + x) * 4);
+		call c.Start: corner w h ATLAS;
+	[end]
+
+	[MakeCircles]
+		int d: 8;
+		while int i: 0; i < 5; i++;
+			int x: 0;
+			int y: 0;
+			bln placed: (Place: d d addr x addr y);
+			circle_x:i is x;
+			circle_y:i is y;
+			circle_d:i is d;
+			VgCanvas c;
+			call Canvas: c x y d d;
+			ptr<VgPath> p: (Vg.NewPath);
+			call p.Circle: d / 2.0 d / 2.0 d / 2.0;
+			VgPaint ink;
+			call ink.Solid: 0xFFFFFFFF;
+			bln drew: (c.Fill: p ink Vg.NONZERO);
+			call Vg.FreePath: p;
+			call c.Done;
+			d is d * 2;
+		;;
+	[end]
+
+	# Each icon from path data on a 24-unit square: what's filled, and what's outlined (with its width).
+	[MakeIcons]
+		icon_px is (24.0 * scale * 1.25 + 0.5) as int;
+		big_px is (24.0 * scale * 4.0 + 0.5) as int;
+		call Icon24: PLAY 'M7 4.5 L19.5 12 L7 19.5 Z' '' 0.0;
+		call Icon24: PAUSE 'M6 4.5 h4 v15 h-4 Z M14 4.5 h4 v15 h-4 Z' '' 0.0;
+		call Icon24: BACK 'M11.5 6 L3 12 L11.5 18 Z M20.5 6 L12 12 L20.5 18 Z' '' 0.0;
+		call Icon24: FORWARD 'M12.5 6 L21 12 L12.5 18 Z M3.5 6 L12 12 L3.5 18 Z' '' 0.0;
+		call Icon24: VOLUME 'M3 9 h4 l5 -4.5 v15 l-5 -4.5 h-4 Z' 'M15 8.5 a5 5 0 0 1 0 7 M17.8 5.8 a9 9 0 0 1 0 12.4' 1.8;
+		call Icon24: VOLUME_LOW 'M3 9 h4 l5 -4.5 v15 l-5 -4.5 h-4 Z' 'M15 8.5 a5 5 0 0 1 0 7' 1.8;
+		call Icon24: MUTED 'M3 9 h4 l5 -4.5 v15 l-5 -4.5 h-4 Z' 'M15.5 9 l5 6 M20.5 9 l-5 6' 1.8;
+		call Icon24: FULLSCREEN '' 'M4 9 V4 h5 M15 4 h5 v5 M20 15 v5 h-5 M9 20 H4 v-5' 2.0;
+		call Icon24: WINDOWED '' 'M9 4 v5 H4 M20 9 h-5 V4 M15 20 v-5 h5 M4 15 h5 v5' 2.0;
+		call Icon24: OPEN 'M3 7 a2 2 0 0 1 2 -2 h4.5 l2 2 h7.5 a2 2 0 0 1 2 2 v9 a2 2 0 0 1 -2 2 h-14 a2 2 0 0 1 -2 -2 Z' '' 0.0;
+		call Icon24: LOOP 'M17 1.5 l4 4 l-4 4 Z M7 22.5 l-4 -4 l4 -4 Z' 'M4 11 v-2 a3.5 3.5 0 0 1 3.5 -3.5 h10.5 M20 13 v2 a3.5 3.5 0 0 1 -3.5 3.5 h-10.5' 2.0;
+		call Icon24: NOTE 'M9 17.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z M21 15.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z' 'M8.1 17.5 V5.2 l12 -2.2 v12.5' 1.8;
+		call Icon24: FILM 'M4 4 h16 a1 1 0 0 1 1 1 v14 a1 1 0 0 1 -1 1 h-16 a1 1 0 0 1 -1 -1 v-14 a1 1 0 0 1 1 -1 Z M10 8.5 v7 l5.5 -3.5 Z' '' 0.0;
+		call Icon24: BIG_PLAY 'M7 4.5 L19.5 12 L7 19.5 Z' '' 0.0 big_px;
+		call Icon24: BIG_PAUSE 'M6 4.5 h4 v15 h-4 Z M14 4.5 h4 v15 h-4 Z' '' 0.0 big_px;
+		call Icon24: BIG_NOTE 'M9 17.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z M21 15.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z' 'M8.1 17.5 V5.2 l12 -2.2 v12.5' 1.8 big_px;
+		call Icon24: BIG_FILM 'M4 4 h16 a1.5 1.5 0 0 1 1.5 1.5 v13 a1.5 1.5 0 0 1 -1.5 1.5 h-16 a1.5 1.5 0 0 1 -1.5 -1.5 v-13 a1.5 1.5 0 0 1 1.5 -1.5 Z M10 8.5 v7 l5.5 -3.5 Z' '' 0.0 big_px;
+	[end]
+
+	[Icon24: int which: 0; ptr<u8> filled: 0; ptr<u8> outlined: 0; f64 width: 0.0; int px: 0;]
+		if px is 0
+			px is icon_px;
+		;;
+		int x: 0;
+		int y: 0;
+		bln placed: (Place: px px addr x addr y);
+		icon_x:which is x;
+		icon_y:which is y;
+		icon_size:which is px;
+		VgCanvas c;
+		call Canvas: c x y px px;
+		call c.m.Scale: px / 24.0 px / 24.0;
+		VgPaint ink;
+		call ink.Solid: 0xFFFFFFFF;
+		if filled:0 is not 0
+			ptr<VgPath> p: (Vg.NewPath);
+			bln read: (p.Svg: filled);
+			bln drew: (c.Fill: p ink Vg.NONZERO);
+			call Vg.FreePath: p;
+		;;
+		if outlined:0 is not 0
+			ptr<VgPath> q: (Vg.NewPath);
+			bln read2: (q.Svg: outlined);
+			bln drew2: (c.Stroke: q ink width Vg.ROUND Vg.ROUND 4.0);
+			call Vg.FreePath: q;
+		;;
+		call c.Done;
+	[end]
+
+	# ---------------------------------------------------------------- fonts
+
+	[ReadFile: ptr<u8> path: 0; ptr<int> length: 0; : ptr<u8>]
+		i64 size: (OS.FileSize: path);
+		if size <= 0 or size > 64000000 return 0;
+		ptr<u8> data: new u8[size as int];
+		if data is 0 return 0;
+		int got: (OS.ReadFile: path data size as int);
+		if got <= 0
+			free data;
+			return 0;
+		;;
+		length:0 is got;
+	[end: data]
+
+	[LoadFonts]
+		str candidates: '/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf'
+			'/usr/share/fonts/noto/NotoSans-Regular.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf'
+			'/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf'
+			'/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+			'/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf'
+			'/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+			'/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf'
+			'/usr/share/fonts/TTF/DejaVuSans.ttf';
+		int length: 0;
+		while int i: 0; i < candidates.len; i++;
+			font_bytes is (ReadFile: candidates:i addr length);
+			if font_bytes is not 0
+				regular is (Fnt.Load: font_bytes length as u32);
+				if regular is not 0
+					strong is (Fnt.Load: font_bytes length as u32);
+					bln moved: (Fnt.Vary: strong Fnt.WEIGHT 600);
+					break;
+				;;
+				free font_bytes;
+				font_bytes is 0;
+			;;
+		;;
+		if regular is 0
+			log 'PHI Media: no font found; text will not be shown\n';
+			return;
+		;;
+		# for characters the main font hasn't (names in Chinese, Japanese, Korean...)
+		str others: '/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf'
+			'/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf';
+		while int i: 0; i < others.len; i++;
+			fallback_bytes is (ReadFile: others:i addr length);
+			if fallback_bytes is not 0
+				fallback is (Fnt.Load: fallback_bytes length as u32);
+				if fallback is not 0 break;
+				free fallback_bytes;
+				fallback_bytes is 0;
+			;;
+		;;
+		call MakeSize: SMALL regular 12.5;
+		call MakeSize: BODY regular 14.5;
+		call MakeSize: LARGE strong 19.0;
+		call MakeSize: TITLE strong 28.0;
+		have_font is true;
+	[end]
+
+	[MakeSize: int which: 0; ptr<FntFace> face: 0; f64 points: 0.0;]
+		u32 ppem: (points * scale + 0.5) as u32;
+		sizes:which is (Fnt.AtSize: face ppem);
+		if fallback is not 0
+			fallback_sizes:which is (Fnt.AtSize: fallback ppem);
+		;;
+		ptr<FntSize> s: sizes:which;
+		ascent:which is s.ascender / 64;
+		line:which is s.height / 64;
+	[end]
+
+	# The glyph for a character in a font, made the first time (an index into glyphs, or -1).
+	[Glyph: int font: 0; int code: 0; : int]
+		u32 key: ((font as u32) << 21) | ((code as u32) & 0x1FFFFF);
+		int idx: (glyph_map.Get: key (-1));
+		if idx >= 0 return idx;
+		if glyph_count >= glyphs.len return -1;
+		ptr<FntSize> size: sizes:font;
+		u32 g: (Fnt.GlyphOf: size.face code as u32);
+		if g is 0 and fallback_sizes:font is not 0
+			u32 fg: (Fnt.GlyphOf: fallback code as u32);
+			if fg is not 0
+				size is fallback_sizes:font;
+				g is fg;
+			;;
+		;;
+		idx is glyph_count;
+		glyph_count++;
+		ptr<FntBitmap> b: (Fnt.Bitmap: size g);
+		if b is 0
+			glyphs:idx.advance is 0;
+			call glyph_map.Set: key idx;
+			return idx;
+		;;
+		glyphs:idx.w is b.width as int;
+		glyphs:idx.h is b.height as int;
+		glyphs:idx.left is b.left;
+		glyphs:idx.top is b.top;
+		glyphs:idx.advance is b.advance;
+		if b.pixels is not 0 and b.width > 0 and b.height > 0
+			int x: 0;
+			int y: 0;
+			if (Place: b.width as int b.height as int addr x addr y)
+				glyphs:idx.x is x;
+				glyphs:idx.y is y;
+				int w: b.width as int;
+				int h: b.height as int;
+				unsafe
+					while int row: 0; row < h; row++;
+						ptr<u32> to: atlas.pixels + (((y + row) * ATLAS + x) * 4);
+						ptr<u8> from: b.pixels + row * w;
+						while int col: 0; col < w; col++;
+							to:col is ((from:col as u32) << 24) | 0x00FFFFFF;
+						;;
+					;;
+				;;
+				call Gpu.Changed: atlas y y + h;
+			;;
+			else
+				glyphs:idx.w is 0;
+				glyphs:idx.h is 0;
+			;;
+		;;
+		call glyph_map.Set: key idx;
+	[end: idx]
+
+	# How wide some text is, in pixels.
+	[Measure: int font: 0; ptr<u8> text: 0; : int]
+		if not have_font return 0;
+		int pen: 0;
+		int pos: 0;
+		while text:pos is not 0
+			int code: (Utf8.At: text pos);
+			pos is pos + (Utf8.Size: text pos);
+			int g: (Glyph: font code);
+			if g >= 0
+				pen is pen + glyphs:g.advance;
+			;;
+		;;
+	[end: (pen + 32) / 64]
+
+	# Text with its baseline at y, from x: how wide it came out. Past max_w (if given) it ends in '…'.
+	[Text: int font: 0; f64 x: 0.0; f64 y: 0.0; ptr<u8> text: 0; u32 colour: 0xFFFFFFFF; int max_w: 0; : int]
+		if not have_font return 0;
+		int ellipsis: 0;
+		bln cut: false;
+		if max_w > 0 and (Measure: font text) > max_w
+			cut is true;
+			ellipsis is (Measure: font '…');
+		;;
+		int pen: ((x * 64.0) as int);
+		int start: pen;
+		int base: (y + 0.5) as int;
+		int pos: 0;
+		while text:pos is not 0
+			int code: (Utf8.At: text pos);
+			pos is pos + (Utf8.Size: text pos);
+			int g: (Glyph: font code);
+			if g < 0
+				continue;
+			;;
+			if cut and (pen + glyphs:g.advance - start) / 64 + ellipsis > max_w
+				pen is pen + (DrawGlyph: font (Glyph: font '…') pen base colour);
+				return (pen - start) / 64;
+			;;
+			pen is pen + (DrawGlyph: font g pen base colour);
+		;;
+	[end: (pen - start + 32) / 64]
+
+	[DrawGlyph: int font: 0; int g: 0; int pen: 0; int base: 0; u32 colour: 0; : int]
+		if g < 0 return 0;
+		if glyphs:g.w > 0
+			f32 x0: ((pen + 32) / 64 + glyphs:g.left) as f32;
+			f32 y0: (base - glyphs:g.top) as f32;
+			f32 u0: glyphs:g.x as f32 / ATLAS;
+			f32 v0: glyphs:g.y as f32 / ATLAS;
+			f32 u1: (glyphs:g.x + glyphs:g.w) as f32 / ATLAS;
+			f32 v1: (glyphs:g.y + glyphs:g.h) as f32 / ATLAS;
+			call Gpu.Quad: atlas x0 y0 x0 + glyphs:g.w y0 + glyphs:g.h u0 v0 u1 v1 colour;
+		;;
+	[end: glyphs:g.advance]
+
+	# Text centred on x.
+	[TextCentred: int font: 0; f64 x: 0.0; f64 y: 0.0; ptr<u8> text: 0; u32 colour: 0xFFFFFFFF; int max_w: 0; : int]
+		int w: (Measure: font text);
+		if max_w > 0 and w > max_w
+			w is max_w;
+		;;
+	[end: (Text: font x - w / 2 y text colour max_w)]
+
+	# ---------------------------------------------------------------- shapes
+
+	[Rect: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; u32 colour: 0;]
+		call Gpu.Quad: atlas x0 y0 x1 y1 white_u white_v white_u white_v colour;
+	[end]
+
+	# A rectangle whose colour goes from top to bottom.
+	[Fade: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; u32 top: 0; u32 bottom: 0;]
+		call Gpu.QuadFade: atlas x0 y0 x1 y1 white_u white_v top bottom;
+	[end]
+
+	# The smallest circle in the atlas at least d across.
+	[CircleFor: f64 d: 0.0; : int]
+		while int i: 0; i < 5; i++;
+			if circle_d:i >= d return i;
+		;;
+	[end: 4]
+
+	[Circle: f64 cx: 0.0; f64 cy: 0.0; f64 r: 0.0; u32 colour: 0;]
+		int c: (CircleFor: r * 2.0);
+		f32 u0: circle_x:c as f32 / ATLAS;
+		f32 v0: circle_y:c as f32 / ATLAS;
+		f32 u1: (circle_x:c + circle_d:c) as f32 / ATLAS;
+		f32 v1: (circle_y:c + circle_d:c) as f32 / ATLAS;
+		call Gpu.Quad: atlas cx - r cy - r cx + r cy + r u0 v0 u1 v1 colour;
+	[end]
+
+	# A rectangle with round corners of radius r: nine quads, the corners from a circle's quarters.
+	[RoundRect: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; f64 r: 0.0; u32 colour: 0;]
+		f64 most: (x1 - x0) / 2.0;
+		if (y1 - y0) / 2.0 < most
+			most is (y1 - y0) / 2.0;
+		;;
+		if r > most
+			r is most;
+		;;
+		if r < 0.5
+			call Rect: x0 y0 x1 y1 colour;
+			return;
+		;;
+		int c: (CircleFor: r * 2.0);
+		f32 ua: circle_x:c as f32 / ATLAS;
+		f32 va: circle_y:c as f32 / ATLAS;
+		f32 um: (circle_x:c as f32 + circle_d:c as f32 / 2.0) / ATLAS;
+		f32 vm: (circle_y:c as f32 + circle_d:c as f32 / 2.0) / ATLAS;
+		f32 ub: (circle_x:c + circle_d:c) as f32 / ATLAS;
+		f32 vb: (circle_y:c + circle_d:c) as f32 / ATLAS;
+		f64 xa: x0 + r;
+		f64 xb: x1 - r;
+		f64 ya: y0 + r;
+		f64 yb: y1 - r;
+		# corners
+		call Gpu.Quad: atlas x0 y0 xa ya ua va um vm colour;
+		call Gpu.Quad: atlas xb y0 x1 ya um va ub vm colour;
+		call Gpu.Quad: atlas x0 yb xa y1 ua vm um vb colour;
+		call Gpu.Quad: atlas xb yb x1 y1 um vm ub vb colour;
+		# edges: the circle's middle line, stretched
+		call Gpu.Quad: atlas xa y0 xb ya um va um vm colour;
+		call Gpu.Quad: atlas xa yb xb y1 um vm um vb colour;
+		call Gpu.Quad: atlas x0 ya xa yb ua vm um vm colour;
+		call Gpu.Quad: atlas xb ya x1 yb um vm ub vm colour;
+		# the middle
+		call Gpu.Quad: atlas xa ya xb yb white_u white_v white_u white_v colour;
+	[end]
+
+	# An icon centred on (cx, cy), size pixels across (0: as it was drawn, which is sharpest).
+	[Icon: int which: 0; f64 cx: 0.0; f64 cy: 0.0; f64 size: 0.0; u32 colour: 0xFFFFFFFF;]
+		int px: icon_size:which;
+		if size <= 0.0
+			size is px;
+		;;
+		f64 h: size / 2.0;
+		f32 u0: icon_x:which as f32 / ATLAS;
+		f32 v0: icon_y:which as f32 / ATLAS;
+		f32 u1: (icon_x:which + px) as f32 / ATLAS;
+		f32 v1: (icon_y:which + px) as f32 / ATLAS;
+		f64 x0: (Float.Round: cx - h);
+		f64 y0: (Float.Round: cy - h);
+		call Gpu.Quad: atlas x0 y0 x0 + size y0 + size u0 v0 u1 v1 colour;
+	[end]
+
+	# A colour with its alpha times a (0 to 1).
+	[Alpha: u32 colour: 0; f64 a: 1.0; : u32]
+		if a >= 1.0 return colour;
+		if a <= 0.0 return colour & 0x00FFFFFF;
+		u32 old: colour >> 24;
+		u32 now: ((old as f64) * a + 0.5) as u32;
+	[end: (colour & 0x00FFFFFF) | (now << 24)]
+}

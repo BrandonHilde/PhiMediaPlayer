@@ -1,0 +1,177 @@
+# PHI Media
+
+A video and audio player written in [PHI](https://github.com/BrandonHilde/PHI). Decoding is done by
+the [PHI Code Library](https://github.com/BrandonHilde/PHI-Code-Library)'s `medialib`, the window,
+input and sound by SDL3, and everything on screen (the video and the interface) is drawn with Vulkan.
+
+![Playing a video](docs/video.png)
+
+| Start | Sound only |
+|---|---|
+| ![Start screen](docs/start.png) | ![Playing sound](docs/sound.png) |
+
+## Building and running
+
+You need PHI 1.2 (`phi` on your `PATH`, or `PHI_EXE`), NASM, SDL3 (`libSDL3.so.0`, from your
+distribution's packages), a Vulkan driver, and git for the first build.
+
+```
+./build.sh                    # build/phimedia/phimedia
+./build.sh run video.mp4      # build, then play a file
+build/phimedia/phimedia song.mp3
+```
+
+The build takes the four libraries it uses (`medialib`, `fontlib`, `corelib`, `vectorlib`) from the
+PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `av1` branch,
+where the AV1 and Opus decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
+another), or from the folder `PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
+updates it.
+
+Text is drawn in the first of these fonts that's installed: Noto Sans, Adwaita Sans, Liberation
+Sans, DejaVu Sans, Droid Sans. Droid Sans Fallback, if installed, covers the characters those don't
+have (in file names in Chinese, Japanese or Korean, say).
+
+## What it plays
+
+Whatever `medialib` reads:
+
+| Container | Video | Sound |
+|---|---|---|
+| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), AV1 (Main profile, 8- and 10-bit) | AAC-LC, MP3, Opus |
+| WebM | VP8, AV1 (Main profile, 8- and 10-bit) | Vorbis, Opus |
+| Ogg | | Vorbis, Opus |
+| MP3 | | MP3 |
+| WAV | | PCM (8 to 32 bits, float) |
+
+Not yet (in medialib): VP9, HEVC, FLAC, 10-bit H.264, interlaced H.264, HE-AAC's extra bands (it
+plays the core, at half the rate).
+
+HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
+
+AV1 and Opus are the PHI Code Library's own decoders, written in PHI for this player's first test file
+(a 3840x2160 AV1 and Opus music video from YouTube), which plays in real time. A file with a codec
+medialib doesn't decode yet is refused by name ("AV1 video and Opus sound aren't supported yet" was
+that file's message before), and a file whose sound plays but whose video codec isn't decoded plays
+its sound, saying so.
+
+## Using it
+
+Open a file with the **Open** button, the **O** key, by dropping it on the window, or by naming it
+on the command line. Moving the mouse shows the controls; they fade out while a video plays.
+
+| Key | Does |
+|---|---|
+| Space, K | play / pause |
+| Left, Right | back / on 5 s (with Shift: 1 s) |
+| J, L | back / on 10 s |
+| Up, Down, mouse wheel | volume |
+| M | mute |
+| F, F11, double-click | full screen (Esc leaves it) |
+| Home, End | start, end |
+| 0 ... 9 | 0% ... 90% of the way through |
+| R | repeat |
+| O | open a file |
+| Q, Ctrl+W | quit |
+
+Click the picture to play or pause; drag along the seek bar to scrub, and the volume bar to set the
+volume.
+
+## How it works
+
+```
+src/phimedia.phi       the program: window, input, the interface's layout and drawing
+src/player/play.phi    playing: the file, the sound, the decoder thread, the clock, seeking
+src/player/gpu.phi     the Vulkan renderer: swapchain, textures, a batch of quads a frame
+src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vectorlib), shapes
+src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shaders.py
+```
+
+- **A pool of threads for AV1** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
+  tiles, loop filter and motion field across them through its `run_jobs` hook (a library starts no
+  threads of its own). A 4K AV1 frame takes about 28 ms this way on a Core Ultra 9 185H, where
+  23.976 frames a second needs 41.7.
+- **Colour on the GPU.** A picture goes to the GPU as its three planes (Y, U and V textures, one byte a
+  sample, or two for 10-bit AV1: R16) and a second pipeline's fragment shader makes it RGB with BT.709, BT.601 or BT.2020's matrix,
+  in video or full range, as the stream says (`Play.SetColours`). A 4K picture is 12 MB this way, not 33.
+- **HDR made SDR on the GPU.** For a PQ or HLG stream the same shader takes the colours to light
+  (HDR's white, 203 nits, as 1.0), from BT.2020's gamut to BT.709's, keeps luminance below 0.6 as it
+  is and rolls off what's above so a 1000-nit highlight is the display's white (HDR's white lands at
+  0.81), then applies the display's gamma (2.2). The tone curve and HDR settings are push constants
+  (`Play.SetColours`); the shader's GLSL is in `tools/make_shaders.py`, which assembles its SPIR-V.
+- **Three threads besides.** The main thread handles events and draws. A video decoder thread decodes
+  packets in order and copies each picture's planes into one of six slots, a few ahead of the
+  clock. A sound thread keeps about 300 ms of decoded sound queued in an SDL3 audio stream, so
+  nothing the window does (a compositor holding it back, a dialog) can starve the sound.
+- **The clock** follows the sound: where the sound sent to SDL ends, less what's still queued and what
+  the device holds. It runs on the wall clock and is steered gently towards that, because the device
+  takes sound in blocks and the raw value moves in steps of tens of milliseconds. Each frame shows the
+  newest picture that's due. After a seek, playing holds until the first picture at the new place is
+  ready, so sound and picture start together.
+- **Drawing.** Every frame is a list of textured quads in one Vulkan pipeline: the vertex shader
+  places pixels, the fragment shader multiplies the texture by the colour. The video is one quad of
+  the video texture; the interface is quads of a 1024×1024 atlas holding a white square (flat colour),
+  circles (round ends and corners, nine-sliced into rounded rectangles), icons drawn once from SVG path
+  data by vectorlib, and glyphs drawn by fontlib as text first needs them. Frames are shown with
+  MAILBOX where the driver has it (FIFO otherwise) and paced to the display's refresh rate.
+- **The shaders** are SPIR-V assembled by `tools/make_shaders.py` (no GLSL compiler needed); its
+  header says what GLSL they're equivalent to. Run it again after changing it.
+
+## Testing
+
+`phimedia --shot MS OUT [--seek S] [--pause] [--mouse X Y] [--size W H] [FILE]` plays for MS
+milliseconds, writes the window's pixels to OUT (raw BGRA) and exits, printing the size and timing
+counters (frames shown and skipped, the largest step of the clock between frames):
+
+```
+build/phimedia/phimedia --shot 3000 /tmp/shot.raw --seek 7 video.mp4
+ffmpeg -f rawvideo -pixel_format bgra -video_size 1280x720 -i /tmp/shot.raw shot.png
+```
+
+Measured on an Intel Arc (Meteor Lake) laptop: 1280×720 and 1920×1080 H.264 at 30 fps and 854×480
+VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 9 ms a frame at 720p and
+20 ms at 1080p, so 1080p at 60 fps won't keep up.
+
+## Limits
+
+- A file is read into memory whole, so files of up to 2 GB.
+- Seeking decodes from the key frame before the place sought; a stream with key frames far apart
+  (some encoders make one every 10 s) takes a moment to seek.
+- One file at a time: no playlists or subtitles yet.
+- Built and tested for 64-bit Linux. The PHI code has nothing Linux-only in it, and SDL3 and Vulkan
+  are on Windows too (and on macOS through MoltenVK), but it hasn't been built for those.
+
+## A PHI 1.2 bug this works round
+
+In a 64-bit Linux program that calls C libraries (here SDL3 and Vulkan), an error a **compiled**
+library (`.philib`) throws and catches inside itself isn't caught: the program stops. medialib reports
+a file it can't read that way (`MdMedia.Open` throws from `OpenInner` and catches it), so a bad file
+ended the player. Compiled from source the same code is caught as it should be, which is why
+`build.sh` copies the libraries' sources beside the program rather than using `.philib` files. To see
+it:
+
+```phi
+use vendor.sdl3;
+use medialib;
+
+phi.T:Program
+{
+	call MediaLib.Start;
+	log 'SDL ticks ' (SDL.GetTicks) '\n';           # any call into C
+	u8 junk[64];
+	ptr<MdMedia> m: (MdMedia.Open: addr junk 64);   # with medialib.philib: the program stops here
+	log 'open gave ' (m as u64) ': ' MdMedia.error '\n';
+	exit 0;
+}
+```
+
+Built with `--target linux64` beside `medialib.philib` it stops with `PHI: not a media file I know on
+line 412 in media.phi`; beside `medialib.phi` and its folder it prints `open gave 0: not a media file
+I know`.
+
+## Licences
+
+PHI Media is licensed under the Apache License 2.0 (`LICENSE`; `NOTICE` says what a build contains).
+The libraries compiled into the program are the PHI Code Library's (Apache 2.0: its `LICENSE` and
+`NOTICE` go with copies of the program) and PHI's standard library (Apache 2.0). SDL3 (zlib) and
+Vulkan are the system's, and aren't shipped. The pictures in `docs/` show the PHI Code Library's
+test files: MDN's CC0 `flower.mp4` and `t-rex-roar.mp3`.

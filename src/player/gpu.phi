@@ -1,0 +1,1164 @@
+# PHI Media's renderer: Vulkan on an SDL3 window, drawing 2D quads.
+#
+# Everything on screen is a quad with a texture and a colour: the video is one quad of the video
+# texture, and the interface is quads of the atlas (a white square for flat colour, glyphs, icons and
+# a circle for round shapes). One pipeline does it all: the vertex shader places pixels, and the
+# fragment shader multiplies the texture by the colour (shaders.phi, from tools/make_shaders.py).
+#
+#   call Gpu.Start: window;
+#   ptr<GpuTexture> t: (Gpu.NewTexture: w h);     # its pixels: t.pixels (0xAARRGGBB, w by h)
+#   if (Gpu.BeginFrame)                           # false while the window can't be drawn on
+#       ... change t.pixels, call Gpu.Changed: t;
+#       call Gpu.Quad: t x0 y0 x1 y1 u0 v0 u1 v1 0xFFFFFFFF;
+#       call Gpu.EndFrame;
+#   ;;
+#
+# One frame is in flight at a time: BeginFrame waits for the last one, so a texture's pixels (which
+# are its staging buffer, kept mapped) can be changed between BeginFrame and EndFrame.
+
+use vendor.sdl3;
+use vendor.vulkan;
+use player.shaders;
+
+# a vertex as the pipeline reads it: 20 bytes
+struct.GpuVertex foreign
+{
+	f32 x;
+	f32 y;
+	f32 u;
+	f32 v;
+	u32 rgba;               # R, G, B, A bytes
+}
+
+struct.GpuTexture
+{
+	int w;
+	int h;
+	u64 image;
+	u64 memory;
+	u64 view;
+	u64 set;                # its descriptor set
+	u64 staging;
+	u64 staging_memory;
+	ptr<u32> pixels;        # w by h of 0xAARRGGBB, mapped: copied to the image when changed
+	bln changed;
+	bln laid_out;           # it's been in SHADER_READ_ONLY_OPTIMAL (false: UNDEFINED)
+	int dirty_top;          # the rows to copy: from dirty_top to dirty_bottom (exclusive)
+	int dirty_bottom;
+	int format;             # Vk.FORMAT_B8G8R8A8_UNORM (pixels as above), or R8_UNORM (a byte a sample)
+	int bpp;                # bytes a sample: 4 or 1
+}
+
+# a video picture's three planes (Y, then U and V at the chroma's size), drawn by the YUV pipeline
+struct.GpuYuv
+{
+	ptr<GpuTexture> y;
+	ptr<GpuTexture> u;
+	ptr<GpuTexture> v;
+	u64 set;                # the three, for the YUV pipeline's bindings 0, 1 and 2
+}
+
+phi.Gpu:Library
+{
+	const int MOST_VERTICES: 120000;
+	const int MOST_BATCHES: 512;
+	const int MOST_IMAGES: 8;
+
+	ptr<SDL_Window> window: 0;
+	ptr<VkInstance_T> instance: 0;
+	u64 surface: 0;
+	ptr<VkPhysicalDevice_T> card: 0;
+	u32 family: 0;
+	ptr<VkDevice_T> device: 0;
+	ptr<VkQueue_T> queue: 0;
+	VkPhysicalDeviceMemoryProperties memory_kinds;
+	str card_name: [256];
+
+	# the swapchain
+	u64 swapchain: 0;
+	int format: 0;
+	int colour_space: 0;
+	int width: 0;
+	int height: 0;
+	u32 image_count: 0;
+	u64 images[8];
+	u64 views[8];
+	u64 framebuffers[8];
+	u64 done[8];            # a semaphore an image's drawing signals, which presenting it waits for
+	bln stale: false;       # the swapchain no longer fits the window
+	int present_mode: 0;    # MAILBOX where there is one (FIFO, the other, may hold a window that's out of sight)
+	u32 image_now: 0;
+
+	u64 render_pass: 0;
+	u64 set_layout: 0;
+	u64 pipe_layout: 0;
+	u64 pipeline: 0;
+	# the YUV pipeline: three planes, and as push constants (bytes 16 to 127) a colour matrix (rows R, G
+	# and B), HDR's settings (PQ, HLG, 1 / white²) and BT.2020 to BT.709's matrix (fragment_yuv's q)
+	u64 yuv_set_layout: 0;
+	u64 yuv_pipe_layout: 0;
+	u64 yuv_pipeline: 0;
+	f32 yuv_matrix[28];             # R, G and B, each as the sum of Y, U, V and 1 times these; then the rest
+	u64 sampler: 0;
+	u64 command_pool: 0;
+	u64 descriptor_pool: 0;
+	ptr<VkCommandBuffer_T> cmd: 0;
+	u64 fence: 0;
+	u64 acquired: 0;
+
+	# the vertices of this frame, written straight into a mapped buffer
+	u64 vbuffer: 0;
+	u64 vmemory: 0;
+	ptr<GpuVertex> vertices: 0;
+	int vcount: 0;
+	# runs of vertices with one texture each
+	u64 batch_set[512];
+	int batch_kind[512];            # 0: the textured pipeline; 1: the YUV one
+	int batch_first[512];
+	int batch_count[512];
+	int batches: 0;
+
+	ptr<GpuTexture> textures[16];
+	int texture_count: 0;
+
+	u32 clear: 0xFF000000;
+	bln in_frame: false;
+
+	# a copy of a frame, for checking what was drawn (Capture)
+	bln capturing: false;
+	u64 capture_buffer: 0;
+	u64 capture_memory: 0;
+	ptr<u8> capture_pixels: 0;
+	u64 capture_bytes: 0;
+	int capture_w: 0;
+	int capture_h: 0;
+
+	[Fail: ptr<u8> what: 0; int code: 0;]
+		log 'PHI Media: Vulkan: ' what ' (' code ')\n';
+		exit 1;
+	[end]
+
+	[Start: ptr<SDL_Window> w: 0;]
+		window is w;
+		call MakeInstance;
+		if not (SDL.Vulkan_CreateSurface: window instance 0 addr surface)
+			log 'PHI Media: no Vulkan surface: ' (SDL.GetError) '\n';
+			exit 1;
+		;;
+		call PickCard;
+		call MakeDevice;
+		call Vk.GetPhysicalDeviceMemoryProperties: card addr memory_kinds;
+		call MakeSync;
+		call MakeRenderPass;
+		call MakePipeline;
+		call MakeSampler;
+		call MakeVertexBuffer;
+		call MakeSwapchain;
+	[end]
+
+	[MakeInstance]
+		u32 wanted: 0;
+		ptr<ptr<u8>> names: (SDL.Vulkan_GetInstanceExtensions: addr wanted);
+		VkApplicationInfo app;
+		app.sType is Vk.STRUCTURE_TYPE_APPLICATION_INFO;
+		app.pApplicationName is 'PHI Media';
+		app.pEngineName is 'PHI';
+		app.apiVersion is Vk.API_VERSION_1_0;
+		VkInstanceCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+		make.pApplicationInfo is addr app;
+		make.enabledExtensionCount is wanted;
+		make.ppEnabledExtensionNames is names;
+		int r: (Vk.CreateInstance: addr make 0 addr instance);
+		if r is not Vk.SUCCESS call Fail: 'no instance' r;
+	[end]
+
+	# The first card that can draw and show on the window (the system lists the one driving the
+	# display first).
+	[PickCard]
+		ptr<VkPhysicalDevice_T> cards[8];
+		u32 count: 8;
+		int r: (Vk.EnumeratePhysicalDevices: instance addr count addr cards);
+		if r < 0 or count is 0 call Fail: 'no graphics card' r;
+		while int i: 0; i < count as int; i++;
+			VkQueueFamilyProperties families[16];
+			u32 queues: 16;
+			call Vk.GetPhysicalDeviceQueueFamilyProperties: cards:i addr queues addr families;
+			while int q: 0; q < queues as int; q++;
+				u32 shows: 0;
+				r is (Vk.GetPhysicalDeviceSurfaceSupportKHR: cards:i q as u32 surface addr shows);
+				if (families:q.queueFlags & Vk.QUEUE_GRAPHICS_BIT) is not 0 and shows is not 0
+					card is cards:i;
+					family is q as u32;
+					VkPhysicalDeviceProperties about;
+					call Vk.GetPhysicalDeviceProperties: card addr about;
+					card_name is addr about.deviceName;
+					return;
+				;;
+			;;
+		;;
+		call Fail: 'no graphics card can show on this window' 0;
+	[end]
+
+	[MakeDevice]
+		f32 priority: 1.0;
+		VkDeviceQueueCreateInfo q;
+		q.sType is Vk.STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+		q.queueFamilyIndex is family;
+		q.queueCount is 1;
+		q.pQueuePriorities is addr priority;
+		ptr<u8> extensions[1];
+		extensions:0 is 'VK_KHR_swapchain';
+		VkDeviceCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+		make.queueCreateInfoCount is 1;
+		make.pQueueCreateInfos is addr q;
+		make.enabledExtensionCount is 1;
+		make.ppEnabledExtensionNames is addr extensions;
+		int r: (Vk.CreateDevice: card addr make 0 addr device);
+		if r is not Vk.SUCCESS call Fail: 'no device' r;
+		call Vk.GetDeviceQueue: device family 0 addr queue;
+	[end]
+
+	[MakeSync]
+		VkCommandPoolCreateInfo pool;
+		pool.sType is Vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		pool.flags is Vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		pool.queueFamilyIndex is family;
+		int r: (Vk.CreateCommandPool: device addr pool 0 addr command_pool);
+		if r is not Vk.SUCCESS call Fail: 'no command pool' r;
+		VkCommandBufferAllocateInfo one;
+		one.sType is Vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		one.commandPool is command_pool;
+		one.level is Vk.COMMAND_BUFFER_LEVEL_PRIMARY;
+		one.commandBufferCount is 1;
+		r is (Vk.AllocateCommandBuffers: device addr one addr cmd);
+		if r is not Vk.SUCCESS call Fail: 'no command buffer' r;
+		VkFenceCreateInfo f;
+		f.sType is Vk.STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		f.flags is Vk.FENCE_CREATE_SIGNALED_BIT;
+		r is (Vk.CreateFence: device addr f 0 addr fence);
+		if r is not Vk.SUCCESS call Fail: 'no fence' r;
+		VkSemaphoreCreateInfo s;
+		s.sType is Vk.STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		r is (Vk.CreateSemaphore: device addr s 0 addr acquired);
+		while int i: 0; i < MOST_IMAGES; i++;
+			r is (Vk.CreateSemaphore: device addr s 0 addr done:i);
+		;;
+		# room for a descriptor set for each texture
+		VkDescriptorPoolSize size;
+		size.type is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		size.descriptorCount is 16;
+		VkDescriptorPoolCreateInfo dp;
+		dp.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		dp.maxSets is 16;
+		dp.poolSizeCount is 1;
+		dp.pPoolSizes is addr size;
+		r is (Vk.CreateDescriptorPool: device addr dp 0 addr descriptor_pool);
+		if r is not Vk.SUCCESS call Fail: 'no descriptor pool' r;
+	[end]
+
+	# Which surface format the swapchain uses: plain BGRA (the pixels are drawn as they are, with no
+	# sRGB curve on top), else whatever the surface lists first.
+	[PickFormat]
+		VkSurfaceFormatKHR formats[64];
+		u32 count: 64;
+		int r: (Vk.GetPhysicalDeviceSurfaceFormatsKHR: card surface addr count addr formats);
+		if count is 0 call Fail: 'the surface has no formats' r;
+		format is formats:0.format;
+		colour_space is formats:0.colorSpace;
+		while int i: 0; i < count as int; i++;
+			if formats:i.format is Vk.FORMAT_B8G8R8A8_UNORM or formats:i.format is Vk.FORMAT_R8G8B8A8_UNORM
+				format is formats:i.format;
+				colour_space is formats:i.colorSpace;
+				return;
+			;;
+		;;
+	[end]
+
+	[MakeRenderPass]
+		call PickFormat;
+		VkAttachmentDescription colour;
+		colour.format is format;
+		colour.samples is Vk.SAMPLE_COUNT_1_BIT;
+		colour.loadOp is Vk.ATTACHMENT_LOAD_OP_CLEAR;
+		colour.storeOp is Vk.ATTACHMENT_STORE_OP_STORE;
+		colour.stencilLoadOp is Vk.ATTACHMENT_LOAD_OP_DONT_CARE;
+		colour.stencilStoreOp is Vk.ATTACHMENT_STORE_OP_DONT_CARE;
+		colour.initialLayout is Vk.IMAGE_LAYOUT_UNDEFINED;
+		colour.finalLayout is Vk.IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		VkAttachmentReference to;
+		to.attachment is 0;
+		to.layout is Vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		VkSubpassDescription pass;
+		pass.pipelineBindPoint is Vk.PIPELINE_BIND_POINT_GRAPHICS;
+		pass.colorAttachmentCount is 1;
+		pass.pColorAttachments is addr to;
+		VkSubpassDependency after;
+		after.srcSubpass is Vk.SUBPASS_EXTERNAL;
+		after.dstSubpass is 0;
+		after.srcStageMask is Vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		after.dstStageMask is Vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		after.srcAccessMask is 0;
+		after.dstAccessMask is Vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		VkRenderPassCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+		make.attachmentCount is 1;
+		make.pAttachments is addr colour;
+		make.subpassCount is 1;
+		make.pSubpasses is addr pass;
+		make.dependencyCount is 1;
+		make.pDependencies is addr after;
+		int r: (Vk.CreateRenderPass: device addr make 0 addr render_pass);
+		if r is not Vk.SUCCESS call Fail: 'no render pass' r;
+	[end]
+
+	[MakeShader: ptr<u32> code: 0; int words: 0; : u64]
+		VkShaderModuleCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		make.codeSize is (words * 4) as usz;
+		make.pCode is code;
+		u64 module: 0;
+		int r: (Vk.CreateShaderModule: device addr make 0 addr module);
+		if r is not Vk.SUCCESS call Fail: 'a shader was refused' r;
+	[end: module]
+
+	[MakePipeline]
+		# set 0, binding 0: the texture
+		VkDescriptorSetLayoutBinding binding;
+		binding.binding is 0;
+		binding.descriptorType is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		binding.descriptorCount is 1;
+		binding.stageFlags is Vk.SHADER_STAGE_FRAGMENT_BIT;
+		VkDescriptorSetLayoutCreateInfo sl;
+		sl.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		sl.bindingCount is 1;
+		sl.pBindings is addr binding;
+		int r: (Vk.CreateDescriptorSetLayout: device addr sl 0 addr set_layout);
+		if r is not Vk.SUCCESS call Fail: 'no descriptor set layout' r;
+		# the push constant: 2 / the target's size
+		VkPushConstantRange push;
+		push.stageFlags is Vk.SHADER_STAGE_VERTEX_BIT;
+		push.offset is 0;
+		push.size is 8;
+		VkPipelineLayoutCreateInfo pl;
+		pl.sType is Vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pl.setLayoutCount is 1;
+		pl.pSetLayouts is addr set_layout;
+		pl.pushConstantRangeCount is 1;
+		pl.pPushConstantRanges is addr push;
+		r is (Vk.CreatePipelineLayout: device addr pl 0 addr pipe_layout);
+		if r is not Vk.SUCCESS call Fail: 'no pipeline layout' r;
+
+		pipeline is (BuildPipeline: pipe_layout addr Shaders.fragment Shaders.fragment.len);
+		call MakeYuvPipeline;
+	[end]
+
+	# The pipeline: the vertex shader and a fragment shader (code, words long), for layout
+	[BuildPipeline: u64 layout: 0; ptr<u32> code: 0; int words: 0; : u64]
+		u64 made: 0;
+		int r: 0;
+		u64 vert: (MakeShader: addr Shaders.vertex Shaders.vertex.len);
+		u64 frag: (MakeShader: code words);
+		VkPipelineShaderStageCreateInfo stages[2];
+		stages:0.sType is Vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages:0.stage is Vk.SHADER_STAGE_VERTEX_BIT;
+		stages:0.module is vert;
+		stages:0.pName is 'main';
+		stages:1.sType is Vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages:1.stage is Vk.SHADER_STAGE_FRAGMENT_BIT;
+		stages:1.module is frag;
+		stages:1.pName is 'main';
+
+		VkVertexInputBindingDescription vb;
+		vb.binding is 0;
+		vb.stride is sizeof GpuVertex;
+		vb.inputRate is Vk.VERTEX_INPUT_RATE_VERTEX;
+		VkVertexInputAttributeDescription attrs[3];
+		attrs:0.location is 0;
+		attrs:0.format is Vk.FORMAT_R32G32_SFLOAT;
+		attrs:0.offset is 0;
+		attrs:1.location is 1;
+		attrs:1.format is Vk.FORMAT_R32G32_SFLOAT;
+		attrs:1.offset is 8;
+		attrs:2.location is 2;
+		attrs:2.format is Vk.FORMAT_R8G8B8A8_UNORM;
+		attrs:2.offset is 16;
+		VkPipelineVertexInputStateCreateInfo vi;
+		vi.sType is Vk.STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+		vi.vertexBindingDescriptionCount is 1;
+		vi.pVertexBindingDescriptions is addr vb;
+		vi.vertexAttributeDescriptionCount is 3;
+		vi.pVertexAttributeDescriptions is addr attrs;
+
+		VkPipelineInputAssemblyStateCreateInfo ia;
+		ia.sType is Vk.STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+		ia.topology is Vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+		VkPipelineViewportStateCreateInfo vp;
+		vp.sType is Vk.STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+		vp.viewportCount is 1;
+		vp.scissorCount is 1;
+		VkPipelineRasterizationStateCreateInfo rs;
+		rs.sType is Vk.STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+		rs.polygonMode is Vk.POLYGON_MODE_FILL;
+		rs.cullMode is Vk.CULL_MODE_NONE;
+		rs.frontFace is Vk.FRONT_FACE_COUNTER_CLOCKWISE;
+		rs.lineWidth is 1.0;
+		VkPipelineMultisampleStateCreateInfo ms;
+		ms.sType is Vk.STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+		ms.rasterizationSamples is Vk.SAMPLE_COUNT_1_BIT;
+		# straight alpha, source over
+		VkPipelineColorBlendAttachmentState blend;
+		blend.blendEnable is 1;
+		blend.srcColorBlendFactor is Vk.BLEND_FACTOR_SRC_ALPHA;
+		blend.dstColorBlendFactor is Vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blend.colorBlendOp is Vk.BLEND_OP_ADD;
+		blend.srcAlphaBlendFactor is Vk.BLEND_FACTOR_ONE;
+		blend.dstAlphaBlendFactor is Vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blend.alphaBlendOp is Vk.BLEND_OP_ADD;
+		blend.colorWriteMask is Vk.COLOR_COMPONENT_R_BIT | Vk.COLOR_COMPONENT_G_BIT | Vk.COLOR_COMPONENT_B_BIT | Vk.COLOR_COMPONENT_A_BIT;
+		VkPipelineColorBlendStateCreateInfo cb;
+		cb.sType is Vk.STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+		cb.attachmentCount is 1;
+		cb.pAttachments is addr blend;
+		int dynamics: Vk.DYNAMIC_STATE_VIEWPORT Vk.DYNAMIC_STATE_SCISSOR;
+		VkPipelineDynamicStateCreateInfo ds;
+		ds.sType is Vk.STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+		ds.dynamicStateCount is 2;
+		ds.pDynamicStates is addr dynamics;
+
+		VkGraphicsPipelineCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		make.stageCount is 2;
+		make.pStages is addr stages;
+		make.pVertexInputState is addr vi;
+		make.pInputAssemblyState is addr ia;
+		make.pViewportState is addr vp;
+		make.pRasterizationState is addr rs;
+		make.pMultisampleState is addr ms;
+		make.pColorBlendState is addr cb;
+		make.pDynamicState is addr ds;
+		make.layout is layout;
+		make.renderPass is render_pass;
+		make.subpass is 0;
+		r is (Vk.CreateGraphicsPipelines: device 0 1 addr make 0 addr made);
+		if r is not Vk.SUCCESS call Fail: 'no pipeline' r;
+		call Vk.DestroyShaderModule: device vert 0;
+		call Vk.DestroyShaderModule: device frag 0;
+	[end: made]
+
+	[MakeYuvPipeline]
+		VkDescriptorSetLayoutBinding bindings[3];
+		while int i: 0; i < 3; i++;
+			bindings:i.binding is i as u32;
+			bindings:i.descriptorType is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			bindings:i.descriptorCount is 1;
+			bindings:i.stageFlags is Vk.SHADER_STAGE_FRAGMENT_BIT;
+		;;
+		VkDescriptorSetLayoutCreateInfo sl;
+		sl.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		sl.bindingCount is 3;
+		sl.pBindings is addr bindings;
+		int r: (Vk.CreateDescriptorSetLayout: device addr sl 0 addr yuv_set_layout);
+		if r is not Vk.SUCCESS call Fail: 'no descriptor set layout for video' r;
+		VkPushConstantRange push;
+		push.stageFlags is Vk.SHADER_STAGE_VERTEX_BIT | Vk.SHADER_STAGE_FRAGMENT_BIT;
+		push.offset is 0;
+		push.size is 128;
+		VkPipelineLayoutCreateInfo pl;
+		pl.sType is Vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pl.setLayoutCount is 1;
+		pl.pSetLayouts is addr yuv_set_layout;
+		pl.pushConstantRangeCount is 1;
+		pl.pPushConstantRanges is addr push;
+		r is (Vk.CreatePipelineLayout: device addr pl 0 addr yuv_pipe_layout);
+		if r is not Vk.SUCCESS call Fail: 'no pipeline layout for video' r;
+		yuv_pipeline is (BuildPipeline: yuv_pipe_layout addr Shaders.fragment_yuv Shaders.fragment_yuv.len);
+	[end]
+
+	[MakeSampler]
+		VkSamplerCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+		make.magFilter is Vk.FILTER_LINEAR;
+		make.minFilter is Vk.FILTER_LINEAR;
+		make.mipmapMode is Vk.SAMPLER_MIPMAP_MODE_NEAREST;
+		make.addressModeU is Vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		make.addressModeV is Vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		make.addressModeW is Vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		make.maxLod is 0.0;
+		int r: (Vk.CreateSampler: device addr make 0 addr sampler);
+		if r is not Vk.SUCCESS call Fail: 'no sampler' r;
+	[end]
+
+	# A memory type of the card's that's among `bits` and has every property in `want`.
+	[MemoryKind: u32 bits: 0; u32 want: 0; : u32]
+		while u32 i: 0; i < memory_kinds.memoryTypeCount; i++;
+			if (bits >> i) & 1 is 1 and (memory_kinds.memoryTypes:i.propertyFlags & want) is want
+				return i;
+			;;
+		;;
+		call Fail: 'no memory of the kind needed' want as int;
+	[end: 0]
+
+	[MakeBuffer: u64 size: 0; u32 usage: 0; ptr<u64> buffer: 0; ptr<u64> memory: 0; : ptr<u8>]
+		VkBufferCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		make.size is size;
+		make.usage is usage;
+		make.sharingMode is Vk.SHARING_MODE_EXCLUSIVE;
+		int r: (Vk.CreateBuffer: device addr make 0 buffer);
+		if r is not Vk.SUCCESS call Fail: 'no buffer' r;
+		VkMemoryRequirements needs;
+		call Vk.GetBufferMemoryRequirements: device buffer:0 addr needs;
+		VkMemoryAllocateInfo give;
+		give.sType is Vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		give.allocationSize is needs.size;
+		give.memoryTypeIndex is (MemoryKind: needs.memoryTypeBits Vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vk.MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		r is (Vk.AllocateMemory: device addr give 0 memory);
+		if r is not Vk.SUCCESS call Fail: 'no memory for a buffer' r;
+		r is (Vk.BindBufferMemory: device buffer:0 memory:0 0);
+		ptr<u8> mapped: 0;
+		u64 whole: 0xFFFFFFFFFFFFFFFF;
+		r is (Vk.MapMemory: device memory:0 0 whole 0 addr mapped);
+		if r is not Vk.SUCCESS call Fail: 'a buffer could not be mapped' r;
+	[end: mapped]
+
+	[MakeVertexBuffer]
+		u64 bytes: (MOST_VERTICES * sizeof GpuVertex) as u64;
+		vertices is (MakeBuffer: bytes Vk.BUFFER_USAGE_VERTEX_BUFFER_BIT addr vbuffer addr vmemory) as ptr<GpuVertex>;
+	[end]
+
+	# ---------------------------------------------------------------- the swapchain
+
+	[MakeSwapchain]
+		VkSurfaceCapabilitiesKHR can;
+		int r: (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR: card surface addr can);
+		if r is not Vk.SUCCESS call Fail: 'the surface could not be asked' r;
+		int w: 0;
+		int h: 0;
+		bln got: (SDL.GetWindowSizeInPixels: window addr w addr h);
+		if can.currentExtent.width is not 0xFFFFFFFF
+			w is can.currentExtent.width as int;
+			h is can.currentExtent.height as int;
+		;;
+		if w < can.minImageExtent.width as int
+			w is can.minImageExtent.width as int;
+		;;
+		if h < can.minImageExtent.height as int
+			h is can.minImageExtent.height as int;
+		;;
+		if can.maxImageExtent.width > 0 and w > can.maxImageExtent.width as int
+			w is can.maxImageExtent.width as int;
+		;;
+		if can.maxImageExtent.height > 0 and h > can.maxImageExtent.height as int
+			h is can.maxImageExtent.height as int;
+		;;
+		width is w;
+		height is h;
+		if w is 0 or h is 0
+			stale is true;
+			return;
+		;;
+		u32 count: can.minImageCount + 1;
+		if can.maxImageCount > 0 and count > can.maxImageCount
+			count is can.maxImageCount;
+		;;
+		if count > MOST_IMAGES as u32
+			count is MOST_IMAGES as u32;
+		;;
+		u32 alpha: Vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+		if (can.supportedCompositeAlpha & alpha) is 0
+			alpha is Vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+			if (can.supportedCompositeAlpha & alpha) is 0
+				alpha is can.supportedCompositeAlpha & (0 - can.supportedCompositeAlpha);
+			;;
+		;;
+		u64 old: swapchain;
+		VkSwapchainCreateInfoKHR make;
+		make.sType is Vk.STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+		make.surface is surface;
+		make.minImageCount is count;
+		make.imageFormat is format;
+		make.imageColorSpace is colour_space;
+		make.imageExtent.width is w as u32;
+		make.imageExtent.height is h as u32;
+		make.imageArrayLayers is 1;
+		make.imageUsage is Vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		if (can.supportedUsageFlags & Vk.IMAGE_USAGE_TRANSFER_SRC_BIT) is not 0
+			make.imageUsage is make.imageUsage | Vk.IMAGE_USAGE_TRANSFER_SRC_BIT;
+		;;
+		make.imageSharingMode is Vk.SHARING_MODE_EXCLUSIVE;
+		make.preTransform is can.currentTransform;
+		make.compositeAlpha is alpha as int;
+		make.presentMode is (PickPresentMode);
+		make.clipped is 1;
+		make.oldSwapchain is old;
+		r is (Vk.CreateSwapchainKHR: device addr make 0 addr swapchain);
+		if r is not Vk.SUCCESS call Fail: 'no swapchain' r;
+		if old is not 0
+			call Vk.DestroySwapchainKHR: device old 0;
+		;;
+		image_count is MOST_IMAGES as u32;
+		r is (Vk.GetSwapchainImagesKHR: device swapchain addr image_count addr images);
+		while int i: 0; i < image_count as int; i++;
+			VkImageViewCreateInfo view;
+			view.sType is Vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			view.image is images:i;
+			view.viewType is Vk.IMAGE_VIEW_TYPE_2D;
+			view.format is format;
+			view.subresourceRange.aspectMask is Vk.IMAGE_ASPECT_COLOR_BIT;
+			view.subresourceRange.levelCount is 1;
+			view.subresourceRange.layerCount is 1;
+			r is (Vk.CreateImageView: device addr view 0 addr views:i);
+			if r is not Vk.SUCCESS call Fail: 'no image view' r;
+			VkFramebufferCreateInfo fb;
+			fb.sType is Vk.STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+			fb.renderPass is render_pass;
+			fb.attachmentCount is 1;
+			fb.pAttachments is addr views:i;
+			fb.width is w as u32;
+			fb.height is h as u32;
+			fb.layers is 1;
+			r is (Vk.CreateFramebuffer: device addr fb 0 addr framebuffers:i);
+			if r is not Vk.SUCCESS call Fail: 'no framebuffer' r;
+		;;
+		stale is false;
+	[end]
+
+	# MAILBOX: frames are shown at the screen's pace but never wait for it, which keeps a window the
+	# compositor isn't showing from stalling the program (the program paces itself). Else FIFO.
+	[PickPresentMode: : int]
+		int modes[16];
+		u32 count: 16;
+		int r: (Vk.GetPhysicalDeviceSurfacePresentModesKHR: card surface addr count addr modes);
+		present_mode is Vk.PRESENT_MODE_FIFO_KHR;
+		while int i: 0; i < count as int; i++;
+			if modes:i is Vk.PRESENT_MODE_MAILBOX_KHR
+				present_mode is Vk.PRESENT_MODE_MAILBOX_KHR;
+			;;
+		;;
+	[end: present_mode]
+
+	[DropSwapchainParts]
+		while int i: 0; i < image_count as int; i++;
+			call Vk.DestroyFramebuffer: device framebuffers:i 0;
+			call Vk.DestroyImageView: device views:i 0;
+			framebuffers:i is 0;
+			views:i is 0;
+		;;
+		image_count is 0;
+	[end]
+
+	[Remake]
+		int r: (Vk.DeviceWaitIdle: device);
+		call DropSwapchainParts;
+		call MakeSwapchain;
+	[end]
+
+	# The window changed size: the swapchain is made again before the next frame.
+	[Resized]
+		stale is true;
+	[end]
+
+	# ---------------------------------------------------------------- textures
+
+	[NewTexture: int w: 0; int h: 0; int format: 0; : ptr<GpuTexture>]
+		ptr<GpuTexture> t: new GpuTexture;
+		t.format is Vk.FORMAT_B8G8R8A8_UNORM;
+		t.bpp is 4;
+		if format is Vk.FORMAT_R8_UNORM
+			t.format is format;
+			t.bpp is 1;
+		;;
+		elif format is Vk.FORMAT_R16_UNORM
+			t.format is format;
+			t.bpp is 2;
+		;;
+		call MakeTexture: t w h;
+		VkDescriptorSetAllocateInfo give;
+		give.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		give.descriptorPool is descriptor_pool;
+		give.descriptorSetCount is 1;
+		give.pSetLayouts is addr set_layout;
+		int r: (Vk.AllocateDescriptorSets: device addr give addr t.set);
+		if r is not Vk.SUCCESS call Fail: 'no descriptor set' r;
+		call Describe: t;
+		textures:texture_count is t;
+		texture_count++;
+	[end: t]
+
+	[MakeTexture: ptr<GpuTexture> t: 0; int w: 0; int h: 0;]
+		t.w is w;
+		t.h is h;
+		VkImageCreateInfo make;
+		make.sType is Vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		make.imageType is Vk.IMAGE_TYPE_2D;
+		make.format is t.format;
+		make.extent.width is w as u32;
+		make.extent.height is h as u32;
+		make.extent.depth is 1;
+		make.mipLevels is 1;
+		make.arrayLayers is 1;
+		make.samples is Vk.SAMPLE_COUNT_1_BIT;
+		make.tiling is Vk.IMAGE_TILING_OPTIMAL;
+		make.usage is Vk.IMAGE_USAGE_TRANSFER_DST_BIT | Vk.IMAGE_USAGE_SAMPLED_BIT;
+		make.sharingMode is Vk.SHARING_MODE_EXCLUSIVE;
+		make.initialLayout is Vk.IMAGE_LAYOUT_UNDEFINED;
+		int r: (Vk.CreateImage: device addr make 0 addr t.image);
+		if r is not Vk.SUCCESS call Fail: 'no image' r;
+		VkMemoryRequirements needs;
+		call Vk.GetImageMemoryRequirements: device t.image addr needs;
+		VkMemoryAllocateInfo give;
+		give.sType is Vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		give.allocationSize is needs.size;
+		give.memoryTypeIndex is (MemoryKind: needs.memoryTypeBits Vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		r is (Vk.AllocateMemory: device addr give 0 addr t.memory);
+		if r is not Vk.SUCCESS call Fail: 'no memory for an image' r;
+		r is (Vk.BindImageMemory: device t.image t.memory 0);
+		VkImageViewCreateInfo view;
+		view.sType is Vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		view.image is t.image;
+		view.viewType is Vk.IMAGE_VIEW_TYPE_2D;
+		view.format is t.format;
+		view.subresourceRange.aspectMask is Vk.IMAGE_ASPECT_COLOR_BIT;
+		view.subresourceRange.levelCount is 1;
+		view.subresourceRange.layerCount is 1;
+		r is (Vk.CreateImageView: device addr view 0 addr t.view);
+		if r is not Vk.SUCCESS call Fail: 'no image view for a texture' r;
+		u64 bytes: (w as u64) * (h as u64) * (t.bpp as u64);
+		t.pixels is (MakeBuffer: bytes Vk.BUFFER_USAGE_TRANSFER_SRC_BIT addr t.staging addr t.staging_memory) as ptr<u32>;
+		t.laid_out is false;
+		t.changed is true;
+		t.dirty_top is 0;
+		t.dirty_bottom is h;
+	[end]
+
+	[Describe: ptr<GpuTexture> t: 0;]
+		VkDescriptorImageInfo image;
+		image.sampler is sampler;
+		image.imageView is t.view;
+		image.imageLayout is Vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		VkWriteDescriptorSet write;
+		write.sType is Vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet is t.set;
+		write.dstBinding is 0;
+		write.descriptorCount is 1;
+		write.descriptorType is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		write.pImageInfo is addr image;
+		call Vk.UpdateDescriptorSets: device 1 addr write 0 0;
+	[end]
+
+	# A texture of another size (a video whose pictures changed size): made again, pixels and all.
+	[Resize: ptr<GpuTexture> t: 0; int w: 0; int h: 0;]
+		if t.w is w and t.h is h return;
+		int r: (Vk.DeviceWaitIdle: device);
+		call Vk.DestroyImageView: device t.view 0;
+		call Vk.DestroyImage: device t.image 0;
+		call Vk.FreeMemory: device t.memory 0;
+		call Vk.DestroyBuffer: device t.staging 0;
+		call Vk.FreeMemory: device t.staging_memory 0;
+		call MakeTexture: t w h;
+		call Describe: t;
+	[end]
+
+	# Its pixels changed: all of them, or rows from top to bottom (exclusive).
+	[Changed: ptr<GpuTexture> t: 0; int top: 0; int bottom: -1;]
+		if bottom < 0 or bottom > t.h
+			bottom is t.h;
+		;;
+		if top < 0
+			top is 0;
+		;;
+		if not t.changed
+			t.dirty_top is top;
+			t.dirty_bottom is bottom;
+			t.changed is true;
+			return;
+		;;
+		if top < t.dirty_top
+			t.dirty_top is top;
+		;;
+		if bottom > t.dirty_bottom
+			t.dirty_bottom is bottom;
+		;;
+	[end]
+
+	[Barrier: u64 image: 0; int from: 0; int to: 0; u32 from_access: 0; u32 to_access: 0; u32 from_stage: 0; u32 to_stage: 0;]
+		VkImageMemoryBarrier b;
+		b.sType is Vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcAccessMask is from_access;
+		b.dstAccessMask is to_access;
+		b.oldLayout is from;
+		b.newLayout is to;
+		b.srcQueueFamilyIndex is Vk.QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex is Vk.QUEUE_FAMILY_IGNORED;
+		b.image is image;
+		b.subresourceRange.aspectMask is Vk.IMAGE_ASPECT_COLOR_BIT;
+		b.subresourceRange.levelCount is 1;
+		b.subresourceRange.layerCount is 1;
+		call Vk.CmdPipelineBarrier: cmd from_stage to_stage 0 0 0 0 0 1 addr b;
+	[end]
+
+	[RecordUpload: ptr<GpuTexture> t: 0;]
+		int from: Vk.IMAGE_LAYOUT_UNDEFINED;
+		u32 from_access: 0;
+		u32 from_stage: Vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		int top: t.dirty_top;
+		int rows: t.dirty_bottom - t.dirty_top;
+		if t.laid_out
+			from is Vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			from_access is Vk.ACCESS_SHADER_READ_BIT;
+			from_stage is Vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		;;
+		else
+			top is 0;
+			rows is t.h;
+		;;
+		call Barrier: t.image from Vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL from_access Vk.ACCESS_TRANSFER_WRITE_BIT from_stage Vk.PIPELINE_STAGE_TRANSFER_BIT;
+		if rows > 0
+			VkBufferImageCopy copy;
+			copy.bufferOffset is (top as u64) * (t.w as u64) * (t.bpp as u64);
+			copy.imageSubresource.aspectMask is Vk.IMAGE_ASPECT_COLOR_BIT;
+			copy.imageSubresource.layerCount is 1;
+			copy.imageOffset.y is top;
+			copy.imageExtent.width is t.w as u32;
+			copy.imageExtent.height is rows as u32;
+			copy.imageExtent.depth is 1;
+			call Vk.CmdCopyBufferToImage: cmd t.staging t.image Vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 addr copy;
+		;;
+		call Barrier: t.image Vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL Vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL Vk.ACCESS_TRANSFER_WRITE_BIT Vk.ACCESS_SHADER_READ_BIT Vk.PIPELINE_STAGE_TRANSFER_BIT Vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		t.laid_out is true;
+		t.changed is false;
+	[end]
+
+	# ---------------------------------------------------------------- a frame
+
+	# Waits for the last frame and takes the next image to draw on: false if there's none to draw on
+	# now (the window is hidden or has no size), and nothing is to be drawn.
+	[BeginFrame: : bln]
+		u64 forever: 0xFFFFFFFFFFFFFFFF;
+		int r: (Vk.WaitForFences: device 1 addr fence 1 forever);
+		if stale
+			call Remake;
+			if stale return false;
+		;;
+		u64 a_while: 100000000;
+		r is (Vk.AcquireNextImageKHR: device swapchain a_while acquired 0 addr image_now);
+		if r is Vk.ERROR_OUT_OF_DATE_KHR
+			call Remake;
+			return false;
+		;;
+		if r is Vk.TIMEOUT or r is Vk.NOT_READY return false;
+		if r is not Vk.SUCCESS and r is not Vk.SUBOPTIMAL_KHR
+			call Fail: 'no image to draw on' r;
+		;;
+		vcount is 0;
+		batches is 0;
+		in_frame is true;
+	[end: true]
+
+	[EndFrame]
+		in_frame is false;
+		int r: (Vk.ResetFences: device 1 addr fence);
+		r is (Vk.ResetCommandBuffer: cmd 0);
+		VkCommandBufferBeginInfo begin;
+		begin.sType is Vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		begin.flags is Vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		r is (Vk.BeginCommandBuffer: cmd addr begin);
+		while int i: 0; i < texture_count; i++;
+			if textures:i.changed
+				call RecordUpload: textures:i;
+			;;
+		;;
+		VkClearValue colour;
+		ptr<f32> rgba: addr colour as ptr<f32>;
+		rgba:0 is ((clear >> 16) & 0xFF) as f32 / 255.0;
+		rgba:1 is ((clear >> 8) & 0xFF) as f32 / 255.0;
+		rgba:2 is (clear & 0xFF) as f32 / 255.0;
+		rgba:3 is 1.0;
+		VkRenderPassBeginInfo pass;
+		pass.sType is Vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+		pass.renderPass is render_pass;
+		pass.framebuffer is framebuffers:image_now;
+		pass.renderArea.extent.width is width as u32;
+		pass.renderArea.extent.height is height as u32;
+		pass.clearValueCount is 1;
+		pass.pClearValues is addr colour;
+		call Vk.CmdBeginRenderPass: cmd addr pass Vk.SUBPASS_CONTENTS_INLINE;
+		if vcount > 0
+			VkViewport view;
+			view.width is width;
+			view.height is height;
+			view.maxDepth is 1.0;
+			call Vk.CmdSetViewport: cmd 0 1 addr view;
+			VkRect2D scissor;
+			scissor.extent.width is width as u32;
+			scissor.extent.height is height as u32;
+			call Vk.CmdSetScissor: cmd 0 1 addr scissor;
+			int bound: -1;
+			f32 scale[2];
+			scale:0 is 2.0 / width;
+			scale:1 is 2.0 / height;
+			u32 both: Vk.SHADER_STAGE_VERTEX_BIT | Vk.SHADER_STAGE_FRAGMENT_BIT;
+			u64 offset: 0;
+			call Vk.CmdBindVertexBuffers: cmd 0 1 addr vbuffer addr offset;
+			while int b: 0; b < batches; b++;
+				u64 layout: pipe_layout;
+				if batch_kind:b is 1
+					layout is yuv_pipe_layout;
+				;;
+				if batch_kind:b is not bound
+					bound is batch_kind:b;
+					if bound is 1
+						call Vk.CmdBindPipeline: cmd Vk.PIPELINE_BIND_POINT_GRAPHICS yuv_pipeline;
+						call Vk.CmdPushConstants: cmd yuv_pipe_layout both 0 8 addr scale;
+						call Vk.CmdPushConstants: cmd yuv_pipe_layout both 16 112 addr yuv_matrix;
+					;;
+					else
+						call Vk.CmdBindPipeline: cmd Vk.PIPELINE_BIND_POINT_GRAPHICS pipeline;
+						call Vk.CmdPushConstants: cmd pipe_layout Vk.SHADER_STAGE_VERTEX_BIT 0 8 addr scale;
+					;;
+				;;
+				call Vk.CmdBindDescriptorSets: cmd Vk.PIPELINE_BIND_POINT_GRAPHICS layout 0 1 addr batch_set:b 0 0;
+				call Vk.CmdDraw: cmd batch_count:b as u32 1 batch_first:b as u32 0;
+			;;
+		;;
+		call Vk.CmdEndRenderPass: cmd;
+		if capturing
+			call RecordCapture;
+		;;
+		r is (Vk.EndCommandBuffer: cmd);
+
+		u32 wait_stage: Vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		VkSubmitInfo submit;
+		submit.sType is Vk.STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.waitSemaphoreCount is 1;
+		submit.pWaitSemaphores is addr acquired;
+		submit.pWaitDstStageMask is addr wait_stage;
+		submit.commandBufferCount is 1;
+		submit.pCommandBuffers is addr cmd;
+		submit.signalSemaphoreCount is 1;
+		submit.pSignalSemaphores is addr done:image_now;
+		r is (Vk.QueueSubmit: queue 1 addr submit fence);
+		if r is not Vk.SUCCESS call Fail: 'the frame was refused' r;
+		VkPresentInfoKHR show;
+		show.sType is Vk.STRUCTURE_TYPE_PRESENT_INFO_KHR;
+		show.waitSemaphoreCount is 1;
+		show.pWaitSemaphores is addr done:image_now;
+		show.swapchainCount is 1;
+		show.pSwapchains is addr swapchain;
+		show.pImageIndices is addr image_now;
+		r is (Vk.QueuePresentKHR: queue addr show);
+		if r is Vk.ERROR_OUT_OF_DATE_KHR or r is Vk.SUBOPTIMAL_KHR
+			stale is true;
+		;;
+	[end]
+
+	# ---------------------------------------------------------------- drawing
+
+	[Abgr: u32 c: 0; : u32]
+	[end: ((c >> 16) & 0xFF) | (c & 0xFF00FF00) | ((c & 0xFF) << 16)]
+
+	# A quad of texture t's (u, v from 0 to 1) from (x0, y0) to (x1, y1), in pixels from the top left.
+	[Quad: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; f32 u0: 0.0; f32 v0: 0.0; f32 u1: 1.0; f32 v1: 1.0; u32 colour: 0xFFFFFFFF;]
+		call Put: t x0 y0 x1 y1 u0 v0 u1 v1 colour colour;
+	[end]
+
+	# A video picture's planes (yuv), drawn from (x0, y0) to (x1, y1) through yuv_matrix.
+	[QuadYuv: ptr<GpuYuv> yuv: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0;]
+		call Put: yuv.y x0 y0 x1 y1 0.0 0.0 1.0 1.0 0xFFFFFFFF 0xFFFFFFFF yuv.set 1;
+	[end]
+
+	# Three planes for video: Y w by h, U and V cw by ch, and the set that draws them together.
+	[NewYuv: int w: 0; int h: 0; int cw: 0; int ch: 0; : ptr<GpuYuv>]
+		ptr<GpuYuv> yuv: new GpuYuv;
+		yuv.y is (NewTexture: w h Vk.FORMAT_R8_UNORM);
+		yuv.u is (NewTexture: cw ch Vk.FORMAT_R8_UNORM);
+		yuv.v is (NewTexture: cw ch Vk.FORMAT_R8_UNORM);
+		VkDescriptorSetAllocateInfo give;
+		give.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		give.descriptorPool is descriptor_pool;
+		give.descriptorSetCount is 1;
+		give.pSetLayouts is addr yuv_set_layout;
+		int r: (Vk.AllocateDescriptorSets: device addr give addr yuv.set);
+		if r is not Vk.SUCCESS call Fail: 'no descriptor set for video' r;
+		call DescribeYuv: yuv;
+	[end: yuv]
+
+	[DescribeYuv: ptr<GpuYuv> yuv: 0;]
+		VkDescriptorImageInfo images[3];
+		images:0.imageView is yuv.y.view;
+		images:1.imageView is yuv.u.view;
+		images:2.imageView is yuv.v.view;
+		VkWriteDescriptorSet writes[3];
+		while int i: 0; i < 3; i++;
+			images:i.sampler is sampler;
+			images:i.imageLayout is Vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			writes:i.sType is Vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes:i.dstSet is yuv.set;
+			writes:i.dstBinding is i as u32;
+			writes:i.descriptorCount is 1;
+			writes:i.descriptorType is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writes:i.pImageInfo is addr images:i;
+		;;
+		call Vk.UpdateDescriptorSets: device 3 addr writes 0 0;
+	[end]
+
+	# The planes made again for another size (nothing in them is kept).
+	[ResizeYuv: ptr<GpuYuv> yuv: 0; int w: 0; int h: 0; int cw: 0; int ch: 0; int bytes: 1;]
+		if yuv.y.w is w and yuv.y.h is h and yuv.u.w is cw and yuv.u.h is ch and yuv.y.bpp is bytes return;
+		# samples of two bytes are R16's (more than 8 bits), of one R8's; a change of them makes the
+		# textures again whatever their size
+		if yuv.y.bpp is not bytes
+			int format: Vk.FORMAT_R8_UNORM;
+			if bytes is 2
+				format is Vk.FORMAT_R16_UNORM;
+			;;
+			yuv.y.format is format;
+			yuv.u.format is format;
+			yuv.v.format is format;
+			yuv.y.bpp is bytes;
+			yuv.u.bpp is bytes;
+			yuv.v.bpp is bytes;
+			yuv.y.w is -1;
+			yuv.u.w is -1;
+			yuv.v.w is -1;
+		;;
+		call Resize: yuv.y w h;
+		call Resize: yuv.u cw ch;
+		call Resize: yuv.v cw ch;
+		call DescribeYuv: yuv;
+	[end]
+
+	# One whose colour goes from top to bottom, sampling one point of the texture.
+	[QuadFade: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; f32 u: 0.0; f32 v: 0.0; u32 top: 0; u32 bottom: 0;]
+		call Put: t x0 y0 x1 y1 u v u v top bottom;
+	[end]
+
+	[Put: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; f32 u0: 0.0; f32 v0: 0.0; f32 u1: 1.0; f32 v1: 1.0; u32 top: 0; u32 bottom: 0; u64 set: 0; int kind: 0;]
+		if vcount + 6 > MOST_VERTICES return;
+		if set is 0
+			set is t.set;
+		;;
+		if batches is 0 or batch_set:(batches - 1) is not set or batch_kind:(batches - 1) is not kind
+			if batches is MOST_BATCHES return;
+			batch_set:batches is set;
+			batch_kind:batches is kind;
+			batch_first:batches is vcount;
+			batch_count:batches is 0;
+			batches++;
+		;;
+		u32 c: (Abgr: top);
+		u32 d: (Abgr: bottom);
+		unsafe
+			ptr<GpuVertex> p: vertices + vcount * sizeof GpuVertex;
+			p:0.x is x0;
+			p:0.y is y0;
+			p:0.u is u0;
+			p:0.v is v0;
+			p:0.rgba is c;
+			p:1.x is x1;
+			p:1.y is y0;
+			p:1.u is u1;
+			p:1.v is v0;
+			p:1.rgba is c;
+			p:2.x is x1;
+			p:2.y is y1;
+			p:2.u is u1;
+			p:2.v is v1;
+			p:2.rgba is d;
+			p:3.x is x0;
+			p:3.y is y0;
+			p:3.u is u0;
+			p:3.v is v0;
+			p:3.rgba is c;
+			p:4.x is x1;
+			p:4.y is y1;
+			p:4.u is u1;
+			p:4.v is v1;
+			p:4.rgba is d;
+			p:5.x is x0;
+			p:5.y is y1;
+			p:5.u is u0;
+			p:5.v is v1;
+			p:5.rgba is d;
+		;;
+		vcount++ 6;
+		batch_count:(batches - 1)++ 6;
+	[end]
+
+	# The next frame drawn is copied back too: after it, (Captured) gives its pixels (capture_w by
+	# capture_h, in the swapchain's format: format says whether B or R comes first).
+	[Capture]
+		capturing is true;
+	[end]
+
+	[RecordCapture]
+		u64 bytes: (width as u64) * (height as u64) * 4;
+		if bytes > capture_bytes
+			if capture_buffer is not 0
+				call Vk.DestroyBuffer: device capture_buffer 0;
+				call Vk.FreeMemory: device capture_memory 0;
+			;;
+			capture_pixels is (MakeBuffer: bytes Vk.BUFFER_USAGE_TRANSFER_DST_BIT addr capture_buffer addr capture_memory);
+			capture_bytes is bytes;
+		;;
+		call Barrier: images:image_now Vk.IMAGE_LAYOUT_PRESENT_SRC_KHR Vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL Vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT Vk.ACCESS_TRANSFER_READ_BIT Vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT Vk.PIPELINE_STAGE_TRANSFER_BIT;
+		VkBufferImageCopy copy;
+		copy.imageSubresource.aspectMask is Vk.IMAGE_ASPECT_COLOR_BIT;
+		copy.imageSubresource.layerCount is 1;
+		copy.imageExtent.width is width as u32;
+		copy.imageExtent.height is height as u32;
+		copy.imageExtent.depth is 1;
+		call Vk.CmdCopyImageToBuffer: cmd images:image_now Vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL capture_buffer 1 addr copy;
+		call Barrier: images:image_now Vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL Vk.IMAGE_LAYOUT_PRESENT_SRC_KHR Vk.ACCESS_TRANSFER_READ_BIT 0 Vk.PIPELINE_STAGE_TRANSFER_BIT Vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+		capture_w is width;
+		capture_h is height;
+		capturing is false;
+	[end]
+
+	# The pixels of the last frame captured, once it's drawn (0 if none was).
+	[Captured: : ptr<u8>]
+		if capture_pixels is 0 return 0;
+		u64 forever: 0xFFFFFFFFFFFFFFFF;
+		int r: (Vk.WaitForFences: device 1 addr fence 1 forever);
+	[end: capture_pixels]
+
+	# Everything let go, before the window is.
+	[Stop]
+		if device is 0 return;
+		int r: (Vk.DeviceWaitIdle: device);
+		while int i: 0; i < texture_count; i++;
+			ptr<GpuTexture> t: textures:i;
+			call Vk.DestroyImageView: device t.view 0;
+			call Vk.DestroyImage: device t.image 0;
+			call Vk.FreeMemory: device t.memory 0;
+			call Vk.DestroyBuffer: device t.staging 0;
+			call Vk.FreeMemory: device t.staging_memory 0;
+		;;
+		if capture_buffer is not 0
+			call Vk.DestroyBuffer: device capture_buffer 0;
+			call Vk.FreeMemory: device capture_memory 0;
+		;;
+		call Vk.DestroyBuffer: device vbuffer 0;
+		call Vk.FreeMemory: device vmemory 0;
+		call DropSwapchainParts;
+		call Vk.DestroySwapchainKHR: device swapchain 0;
+		call Vk.DestroyPipeline: device pipeline 0;
+		call Vk.DestroyPipelineLayout: device pipe_layout 0;
+		call Vk.DestroyDescriptorSetLayout: device set_layout 0;
+		call Vk.DestroyDescriptorPool: device descriptor_pool 0;
+		call Vk.DestroySampler: device sampler 0;
+		call Vk.DestroyRenderPass: device render_pass 0;
+		call Vk.DestroyFence: device fence 0;
+		call Vk.DestroySemaphore: device acquired 0;
+		while int i: 0; i < MOST_IMAGES; i++;
+			call Vk.DestroySemaphore: device done:i 0;
+		;;
+		call Vk.DestroyCommandPool: device command_pool 0;
+		call Vk.DestroyDevice: device 0;
+		call SDL.Vulkan_DestroySurface: instance surface 0;
+		call Vk.DestroyInstance: instance 0;
+		device is 0;
+	[end]
+}

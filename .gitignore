@@ -1,0 +1,14 @@
+# build output
+build/
+# the PHI Code Library, cloned by build.sh
+.deps/
+# its libraries' sources, copied beside the program by build.sh
+src/corelib.phi
+src/corelib/
+src/fontlib.phi
+src/fontlib/
+src/vectorlib.phi
+src/vectorlib/
+src/medialib.phi
+src/medialib/
+*.philib

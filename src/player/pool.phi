@@ -1,0 +1,116 @@
+# PHI Media's threads for work that splits: the AV1 decoder's tiles, loop filter and motion field (it
+# asks through its run_jobs hook, as a library starts no threads of its own).
+#
+#   call Pool.Start: 12;                        # once: twelve threads, waiting
+#   av1.run_jobs is addr Pool.Av1;              # the decoder's work now runs on them
+#   call Pool.Run: addr Work ctx n;             # Work: ctx i for i = 0 .. n - 1, at once; back when all are done
+#
+# One caller at a time: the decoder thread. The calling thread does jobs too. A thread with nothing to
+# do waits awake for a while (a frame's jobs come in quick succession), then sleeps a millisecond at a time.
+
+use medialib;
+use user.threads;
+
+phi.Pool:Library
+{
+	lock jobs_lock;
+	method<ptr<u8> int> job_fn: 0;
+	ptr<u8> job_ctx: 0;
+	int job_total: 0;
+	int job_next: 0;
+	int job_done: 0;
+	int threads: 0;
+
+	[Start: int n: 0;]
+		while threads < n
+			int t: (Threads.Start: addr Thread threads StackSize.HUGE);
+			if t < 0
+				break;
+			;;
+			threads++;
+		;;
+	[end]
+
+	# fn: ctx i for every i below n, on the pool's threads and this one; back when all are done
+	[Run: method<ptr<u8> int> fn: 0; ptr<u8> ctx: 0; int n: 0;]
+		if threads is 0 or n < 2
+			while int i: 0; i < n; i++;
+				call fn: ctx i;
+			;;
+			return;
+		;;
+		locked jobs_lock
+			job_fn is fn;
+			job_ctx is ctx;
+			job_next is 0;
+			job_done is 0;
+			job_total is n;
+		;;
+		while true
+			int i: -1;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+				;;
+			;;
+			if i < 0
+				break;
+			;;
+			call fn: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+		while true
+			bln all: false;
+			locked jobs_lock
+				all is job_done >= job_total;
+			;;
+			if all
+				break;
+			;;
+			call OS.Yield;
+		;;
+		locked jobs_lock
+			job_total is 0;
+		;;
+	[end]
+
+	[Thread: int id: 0;]
+		int idle: 0;
+		while true
+			int i: -1;
+			ptr<u8> ctx: 0;
+			method<ptr<u8> int> fn: 0;
+			locked jobs_lock
+				if job_next < job_total
+					i is job_next;
+					job_next++;
+					ctx is job_ctx;
+					fn is job_fn;
+				;;
+			;;
+			if i < 0
+				idle++;
+				if idle < 2000
+					call OS.Yield;
+				;;
+				else
+					call OS.Sleep: 1;
+				;;
+				continue;
+			;;
+			idle is 0;
+			call fn: ctx i;
+			locked jobs_lock
+				job_done++;
+			;;
+		;;
+	[end]
+
+	# the AV1 decoder's run_jobs
+	[Av1: ptr<u8> ctx: 0; int n: 0;]
+		call Run: addr MdAv1Dec.Job ctx n;
+	[end]
+}
