@@ -191,7 +191,7 @@ phi.PhiMedia:Program
 	call View.Start;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
 	filters:0.name is 'Video, sound and pictures';
-	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
+	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;svg;svgz;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 
@@ -393,7 +393,8 @@ phi.PhiMedia:Program
 
 	# Sends SDL the events shot_keys names, as a keyboard and a mouse would: > and < Right and Left, e and h
 	# End and Home, u and d Up and Down, s Space, n Enter, D Page Down, W and V the wheel up and down where the mouse is, G a drag of
-	# 200 left and 100 up, F a click on the picture, a . half a second's wait, and any other itself.
+	# 200 left and 100 up, F a click on the picture, X and x the window made
+	# small and big, a . half a second's wait, and any other itself.
 	[Script]
 		str keys: '';
 		keys is shot_keys;
@@ -406,6 +407,17 @@ phi.PhiMedia:Program
 				;;
 				script_at is (SDL.GetTicks) + 500;
 				return;
+			;;
+			if c is 'X' or c is 'x'
+				# (the window made small, or big again)
+				bln sized_: false;
+				if c is 'X'
+					sized_ is (SDL.SetWindowSize: window 560 340);
+				;;
+				else
+					sized_ is (SDL.SetWindowSize: window 1280 720);
+				;;
+				continue;
 			;;
 			if c is 'W' or c is 'V'
 				SDL_Event e;

@@ -469,6 +469,7 @@ phi.Gallery:Library
 			call Layout;
 			if had
 				target is middle / columns * row_h - (h - top) / 2.0;
+				call Keep;
 				scroll is target;
 			;;
 			again is true;
@@ -605,6 +606,9 @@ phi.Gallery:Library
 		bln any: false;
 		int first: (scroll / row_h) as int * columns;
 		int in_sight: (((h - top) / row_h) as int + 2) * columns;
+		if first < 0
+			first is 0;
+		;;
 		int next_: first;
 		# (as many again on from there, and as many before)
 		int order: 0;
@@ -777,6 +781,9 @@ phi.Gallery:Library
 		int last: first + (((h - top) / row_h) as int + 2) * columns;
 		if last > files
 			last is files;
+		;;
+		if first < 0
+			first is 0;
 		;;
 		f64 r: 12.0 * tile_w / Thumbs.W;
 		# what's behind them; then the thumbnails, a texture at a time; then what's written on them

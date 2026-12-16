@@ -119,7 +119,7 @@ phi.Gpu:Library
 	int batch_count[512];
 	int batches: 0;
 
-	ptr<GpuTexture> textures[16];
+	ptr<GpuTexture> textures[32];
 	int texture_count: 0;
 
 	u32 clear: 0xFF000000;
@@ -250,10 +250,10 @@ phi.Gpu:Library
 		# room for a descriptor set for each texture
 		VkDescriptorPoolSize size;
 		size.type is Vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		size.descriptorCount is 16;
+		size.descriptorCount is 32;
 		VkDescriptorPoolCreateInfo dp;
 		dp.sType is Vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		dp.maxSets is 16;
+		dp.maxSets is 32;
 		dp.poolSizeCount is 1;
 		dp.pPoolSizes is addr size;
 		r is (Vk.CreateDescriptorPool: device addr dp 0 addr descriptor_pool);

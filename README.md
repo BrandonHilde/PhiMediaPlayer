@@ -25,7 +25,7 @@ distribution's packages), a Vulkan driver, and git for the first build.
 build/phimedia/phimedia song.mp3
 ```
 
-The build takes the five libraries it uses (`medialib`, `imagelib`, `fontlib`, `corelib`, `vectorlib`) from the
+The build takes the six libraries it uses (`medialib`, `imagelib`, `svglib`, `fontlib`, `corelib`, `vectorlib`) from the
 PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `formats` branch,
 where the newer decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
 another), or from the folder `PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
@@ -50,13 +50,13 @@ Whatever `medialib` reads:
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
 And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF, TIFF (a
-scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM). A print's CMYK JPEG is shown in RGB. A photograph with an orientation is shown the right way up.
+scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM), and SVG drawings (SVGZ too). A print's CMYK JPEG is shown in RGB. A photograph with an orientation is shown the right way up.
 
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
 Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, HEVC, DTS, 10-bit, 4:2:2 and interlaced
-H.264. Of pictures: SVG, HEIC, JPEG XL, and AVIFs that move (their still picture shows). Color profiles
+H.264. Of pictures: HEIC, JPEG XL, and AVIFs that move (their still picture shows). Color profiles
 and HDR's curves aren't applied to pictures.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
@@ -121,6 +121,7 @@ src/phimedia.phi       the program: window, input, the interface's layout and dr
 src/player/view.phi    pictures: the folder, zooming and turning, animations
 src/player/gallery.phi the gallery: the folder's files, what helpers are asked for, scrolling, drawing
 src/player/thumbs.phi  a helper: makes the gallery's thumbnails
+src/player/fonts.phi   the fonts an SVG's text is drawn in
 src/player/play.phi    playing: the file, the sound, the decoder thread, the clock, seeking
 src/player/gpu.phi     the Vulkan renderer: swapchain, textures, a batch of quads a frame
 src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vectorlib), shapes
@@ -150,7 +151,10 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   ready, so sound and picture start together.
 - **Pictures** (`src/player/view.phi`) are decoded whole when they're opened (a 20-megapixel JPEG takes about
   0.3 s), the folder's next one on a thread of its own while this one's looked at, then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
-  photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares.
+  photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares. An SVG
+  is drawn as many pixels across as the display has (2048 to 4096), so zoomed far in it does soften; its pattern is
+  light, as most are made to be on white. Its text is in the system's Noto (or Liberation, or DejaVu) Sans, Serif or
+  Mono, whichever its font is nearest to, not that font itself.
 - **The gallery's thumbnails** are made by helpers: up to six copies of this program run as `phimedia --thumbs`,
   which are asked for one file after another through pipes (`src/player/thumbs.phi` says how). They're processes
   because the decoders keep some of what they know in their library, where what's playing has it too; and a file

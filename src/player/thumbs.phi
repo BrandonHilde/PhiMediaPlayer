@@ -12,6 +12,8 @@ use vendor.sdl3;
 use imagelib;
 use medialib;
 use memory.mem;
+use svglib;
+use player.fonts;
 
 ThumbC.open: ptr<u8> path int flags: int;
 ThumbC.mmap: ptr<u8> place u64 size int protection int flags int fd i64 offset: ptr<u8>;
@@ -28,9 +30,11 @@ phi.Thumbs:Library
 	const int SOUND: 2;
 	const u32 MAGIC: 0x4D485450;
 	const int HEAD: 16;                     # (what's given before the pixels)
-	const u32 BEHIND: 0xFF5E5F68;           # what's behind a see-through picture
+	const u32 DARK: 0xFF5E5F68;             # what's behind a see-through picture
+	const u32 PAPER: 0xFFEEEEF1;            # and a drawing
 	const u32 AROUND: 0xFF23252E;           # and round one that doesn't fill it
 
+	u32 behind: 0;
 	u32 made[76800];
 	u32 asking[2];
 	u32 head[4];
@@ -56,6 +60,9 @@ phi.Thumbs:Library
 		call MediaLib.Start;
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
+		Img.svg is addr Svg.ForImg;
+		Svg.font is addr Fonts.For;
+		Svg.least is 240;
 		ptr<SDL_IOStream> from: (SDL.IOFromFile: '/dev/stdin' 'rb');
 		ptr<SDL_IOStream> to: (SDL.IOFromFile: '/dev/stdout' 'wb');
 		if from is 0 or to is 0 return;
@@ -113,6 +120,10 @@ phi.Thumbs:Library
 	[OfPicture: : bln]
 		ptr<ImgAnimation> a: (Img.OpenAnimation: bytes size as u32);
 		if a is 0 return false;
+		behind is DARK;
+		if (Img.Format: bytes size as u32) is Img.SVG
+			behind is PAPER;
+		;;
 		call Shrink: a.frame.pixels a.w a.h (a.w as f64) / (a.h as f64);
 		call Img.CloseAnimation: a;
 	[end: true]
@@ -300,9 +311,9 @@ phi.Thumbs:Library
 
 	# one of the picture's lines, dw wide, into row_sums: 0 to 255 in 256ths
 	[Line: ptr<u32> s: 0; int sw: 1; f64 rx: 0.0; f64 rw: 1.0; int dw: 1;]
-		u32 br: (BEHIND >> 16) & 255;
-		u32 bg: (BEHIND >> 8) & 255;
-		u32 bb: BEHIND & 255;
+		u32 br: (behind >> 16) & 255;
+		u32 bg: (behind >> 8) & 255;
+		u32 bb: behind & 255;
 		i64 from: (rx * 256.0) as i64;
 		f64 step: rw * 256.0 / dw;
 		while int x: 0; x < dw; x++;

@@ -1,0 +1,171 @@
+# The fonts an SVG's text is drawn in: the system's plain, serif or fixed-width one, whichever the drawing's font is
+# nearest to, as heavy and as slanted as it asks; and for a letter that one hasn't, the first of some others that has it.
+#
+#   Svg.font is addr Fonts.For;
+#
+# They're the drawings' own (the interface has its own of the same files), as they're used on the thread that
+# reads pictures. Each is read the first time it's wanted, and kept.
+
+use fontlib;
+use player.ui;
+use player.view;
+
+phi.Fonts:Library
+{
+	const int KINDS: 3;                 # plain, serif, fixed
+	const int OTHERS: 6;
+
+	ptr<FntFace> faces[12];             # of a kind, upright, upright and bold, slanted, and slanted and bold
+	bln looked[12];
+	ptr<FntFace> others[6];
+	bln others_looked: false;
+
+	[For: ptr<u8> family: 0; int weight: 400; bln slanted: false; int code: 0; : ptr<FntFace>]
+		int kind: (Kind: family);
+		int which: kind * 4;
+		if slanted
+			which++ 2;
+		;;
+		if weight >= 600
+			which++;
+		;;
+		ptr<FntFace> face: (Face: which);
+		if face is 0 and slanted
+			face is (Face: which - 2);
+		;;
+		if face is 0 and kind > 0
+			face is (Face: which % 2);
+		;;
+		if face is not 0 and (code <= ' ' or (Fnt.GlyphOf: face code as u32) is not 0) return face;
+		call Others;
+		while int i: 0; i < OTHERS; i++;
+			ptr<FntFace> o: others:i;
+			if o is not 0
+				if (Fnt.GlyphOf: o code as u32) is not 0 return o;
+			;;
+		;;
+	[end: face]
+
+	# which kind a font-family is, by the first of its names that says
+	[Kind: ptr<u8> family: 0; : int]
+		if family is 0 return 0;
+		str name: '';
+		int i: 0;
+		while family:i is not 0 and name.len < 200
+			name++ (View.Small: family:i) as u8 as chr;
+			i++;
+		;;
+		str fixed: 'mono' 'courier' 'consol' 'menlo' 'typewriter';
+		while int k: 0; k < fixed.len; k++;
+			if (Has: name fixed:k) return 2;
+		;;
+		str plain: 'sans' 'arial' 'helvetica' 'verdana';
+		while int k: 0; k < plain.len; k++;
+			if (Has: name plain:k) return 0;
+		;;
+		str serif: 'serif' 'times' 'georgia' 'garamond' 'roman' 'palatino' 'cambria' 'utopia';
+		while int k: 0; k < serif.len; k++;
+			if (Has: name serif:k) return 1;
+		;;
+	[end: 0]
+
+	[Has: ptr<u8> text: 0; ptr<u8> part: 0; : bln]
+		while text:0 is not 0
+			int i: 0;
+			while part:i is not 0 and text:i is part:i
+				i++;
+			;;
+			if part:i is 0 return true;
+			text is text + 1;
+		;;
+	[end: false]
+
+	[Face: int which: 0; : ptr<FntFace>]
+		if looked:which return faces:which;
+		looked:which is true;
+		str plain: '/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf'
+			'/usr/share/fonts/noto/NotoSans-Regular.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf'
+			'/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+			'/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+		str plain_slanted: '/usr/share/fonts/google-noto-vf/NotoSans-Italic[wght].ttf'
+			'/usr/share/fonts/noto/NotoSans-Italic.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf'
+			'/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf';
+		str serif: '/usr/share/fonts/google-noto-vf/NotoSerif[wght].ttf'
+			'/usr/share/fonts/noto/NotoSerif-Regular.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf'
+			'/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf'
+			'/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf';
+		str serif_slanted: '/usr/share/fonts/google-noto-vf/NotoSerif-Italic[wght].ttf'
+			'/usr/share/fonts/noto/NotoSerif-Italic.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf'
+			'/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Italic.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf';
+		str fixed: '/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf'
+			'/usr/share/fonts/noto/NotoSansMono-Regular.ttf'
+			'/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf'
+			'/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf'
+			'/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf'
+			'/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf';
+		ptr<FntFace> face: 0;
+		when which / 2
+			is 0
+				face is (First: plain);
+			;;
+			is 1
+				face is (First: plain_slanted);
+			;;
+			is 2
+				face is (First: serif);
+			;;
+			is 3
+				face is (First: serif_slanted);
+			;;
+			is 4
+				face is (First: fixed);
+			;;
+			else
+			;;
+		;;
+		if face is not 0 and which % 2 is 1
+			bln heavier: (Fnt.Vary: face Fnt.WEIGHT 700);
+		;;
+		faces:which is face;
+	[end: face]
+
+	# the first of some files that's there and is a font
+	[First: str names[]; : ptr<FntFace>]
+		while int i: 0; i < names.len; i++;
+			ptr<FntFace> face: (Load: names:i);
+			if face is not 0 return face;
+		;;
+	[end: 0]
+
+	[Load: ptr<u8> file: 0; : ptr<FntFace>]
+		int length: 0;
+		ptr<u8> bytes: (Ui.ReadFile: file addr length);
+		if bytes is 0 return 0;
+		ptr<FntFace> face: (Fnt.Load: bytes length as u32);
+		if face is 0
+			free bytes;
+		;;
+	[end: face]
+
+	[Others]
+		if others_looked return;
+		others_looked is true;
+		str names: '/usr/share/fonts/google-noto-vf/NotoSansSymbols[wght].ttf'
+			'/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf'
+			'/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf'
+			'/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+			'/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf'
+			'/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf';
+		while int i: 0; i < OTHERS; i++;
+			others:i is (Load: names:i);
+		;;
+	[end]
+}

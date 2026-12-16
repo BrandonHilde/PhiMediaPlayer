@@ -24,6 +24,8 @@ use memory.mem;
 use user.threads;
 use player.gpu;
 use player.pool;
+use svglib;
+use player.fonts;
 
 phi.View:Library
 {
@@ -56,6 +58,7 @@ phi.View:Library
 	int in_texture: -1;                 # the one the texture has
 	ptr<GpuTexture> texture: 0;
 	ptr<GpuTexture> check: 0;
+	ptr<GpuTexture> paper: 0;           # the same for a drawing, which is mostly made to be on white
 
 	# the picture being read, or read and not shown yet (Load fills these in)
 	str ahead_path: '';
@@ -93,6 +96,20 @@ phi.View:Library
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
 		MdAvif.run_jobs is addr Pool.Av1;
+		# (an SVG is drawn about as big as the display, so it's sharp in a window that fills it)
+		Img.svg is addr Svg.ForImg;
+		Svg.font is addr Fonts.For;
+		Svg.least is 2048;
+		ptr<SDL_DisplayMode> mode: (SDL.GetCurrentDisplayMode: (SDL.GetPrimaryDisplay));
+		if mode is not 0
+			int long_: (mode.w * mode.pixel_density) as int;
+			if long_ > 2048
+				Svg.least is long_;
+			;;
+			if long_ > 4096
+				Svg.least is 4096;
+			;;
+		;;
 		texture is (Gpu.NewTexture: 16 16 Vk.FORMAT_B8G8R8A8_UNORM);
 		check is (Gpu.NewTexture: CHECK CHECK Vk.FORMAT_B8G8R8A8_UNORM);
 		while int i: 0; i < CHECK * CHECK; i++;
@@ -103,6 +120,15 @@ phi.View:Library
 			check.pixels:i is c;
 		;;
 		call Gpu.Changed: check;
+		paper is (Gpu.NewTexture: CHECK CHECK Vk.FORMAT_B8G8R8A8_UNORM);
+		while int i: 0; i < CHECK * CHECK; i++;
+			u32 c: 0xFFF4F4F6;
+			if (((i % CHECK) / 16 + i / CHECK / 16) & 1) is 1
+				c is 0xFFE8E8EC;
+			;;
+			paper.pixels:i is c;
+		;;
+		call Gpu.Changed: paper;
 	[end]
 
 	# ---------------------------------------------------------------- which files are pictures
@@ -129,7 +155,7 @@ phi.View:Library
 			;;
 			end_++ c as chr;
 		;;
-		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam' 'tif' 'tiff' 'avif' 'avifs';
+		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam' 'tif' 'tiff' 'avif' 'avifs' 'svg' 'svgz';
 		while int i: 0; i < known.len; i++;
 			if end_ is known:i return true;
 		;;
@@ -332,11 +358,17 @@ phi.View:Library
 			is Img.AVIF
 				about is 'AVIF';
 			;;
+			is Img.SVG
+				about is 'SVG';
+			;;
 			else
 				about is 'PNM';
 			;;
 		;;
-		about++ '  ·  ' w '×' h;
+		if about is not 'SVG'
+			# (a drawing has no size of its own, but the one it's been drawn at)
+			about++ '  ·  ' w '×' h;
+		;;
 		if moving
 			about++ '  ·  moving';
 		;;
@@ -829,6 +861,10 @@ phi.View:Library
 
 	# squares of two greys where it's seen through, as far as the window goes
 	[Checks: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; int ww: 0; int wh: 0;]
+		ptr<GpuTexture> under: check;
+		if (Img.Format: bytes bytes_n) is Img.SVG
+			under is paper;
+		;;
 		if x0 < 0.0
 			x0 is 0.0;
 		;;
@@ -853,7 +889,7 @@ phi.View:Library
 				if dw > CHECK
 					dw is CHECK;
 				;;
-				call Gpu.Quad: check x y x + dw y + dh 0.0 0.0 dw / CHECK dh / CHECK;
+				call Gpu.Quad: under x y x + dw y + dh 0.0 0.0 dw / CHECK dh / CHECK;
 				x is x + CHECK;
 			;;
 			y is y + CHECK;

@@ -13,6 +13,8 @@ src/medialib.phi
 src/medialib/
 src/imagelib.phi
 src/imagelib/
+src/svglib.phi
+src/svglib/
 *.philib
 
 # Video, sound and pictures: the repository keeps to code and documents
