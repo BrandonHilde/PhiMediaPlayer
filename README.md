@@ -10,6 +10,10 @@ input and sound by SDL3, and everything on screen (the video and the interface) 
 |---|---|
 | ![Start screen](docs/start.png) | ![Playing sound](docs/sound.png) |
 
+A folder's gallery:
+
+![The gallery](docs/gallery.png)
+
 ## Building and running
 
 You need PHI 1.2 (`phi` on your `PATH`, or `PHI_EXE`), NASM, SDL3 (`libSDL3.so.0`, from your
@@ -79,6 +83,7 @@ on the command line. Moving the mouse shows the controls; they fade out while a 
 | Home, End | start, end |
 | 0 ... 9 | 0% ... 90% of the way through |
 | R | repeat |
+| G | the folder's gallery |
 | O | open a file |
 | Q, Ctrl+W | quit |
 
@@ -98,11 +103,24 @@ With a picture open, the rest of its folder's pictures are a key away, in the or
 With a video, click the picture to play or pause; drag along the seek bar to scrub, and the volume bar to set the
 volume.
 
+**G**, or the button of four squares, shows the folder's pictures, videos and sounds as thumbnails, a video's with
+its length. A video that's playing waits meanwhile; a sound goes on. Opening or dropping a folder shows its gallery,
+and with nothing open G shows your pictures folder's.
+
+| Key | Does |
+|---|---|
+| arrows, Page Up, Page Down, Home, End | go from one to another |
+| Enter, Space, click | open it |
+| mouse wheel, the bar on the right | scroll |
+| G, Esc, Backspace | back to what was open |
+
 ## How it works
 
 ```
 src/phimedia.phi       the program: window, input, the interface's layout and drawing
 src/player/view.phi    pictures: the folder, zooming and turning, animations
+src/player/gallery.phi the gallery: the folder's files, what helpers are asked for, scrolling, drawing
+src/player/thumbs.phi  a helper: makes the gallery's thumbnails
 src/player/play.phi    playing: the file, the sound, the decoder thread, the clock, seeking
 src/player/gpu.phi     the Vulkan renderer: swapchain, textures, a batch of quads a frame
 src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vectorlib), shapes
@@ -133,6 +151,13 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
 - **Pictures** (`src/player/view.phi`) are decoded whole when they're opened (a 20-megapixel JPEG takes about
   0.3 s), the folder's next one on a thread of its own while this one's looked at, then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
   photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares.
+- **The gallery's thumbnails** are made by helpers: up to six copies of this program run as `phimedia --thumbs`,
+  which are asked for one file after another through pipes (`src/player/thumbs.phi` says how). They're processes
+  because the decoders keep some of what they know in their library, where what's playing has it too; and a file
+  that stops one stops nothing else. What's in sight is made first, then a little further on. A video's is the first
+  picture from a key frame a tenth of the way in, or further on if that's all but black. The newest 400 are kept,
+  in textures, and nothing's written to disk: opened again later, the gallery makes them again (a screenful of
+  9-megapixel photographs takes about a second).
 - **Drawing.** Every frame is a list of textured quads in one Vulkan pipeline: the vertex shader
   places pixels, the fragment shader multiplies the texture by the colour. The video is one quad of
   the video texture; the interface is quads of a 1024×1024 atlas holding a white square (flat colour),

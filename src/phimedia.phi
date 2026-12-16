@@ -17,7 +17,10 @@
 # the wheel, + and - zoom, 0 fits it in the window and 1 (or Z) shows it at its own size; drag to move about;
 # R turns it; Space stops and starts an animation.
 #
-# A file can also be dropped on the window.
+# G shows the folder's pictures, videos and sounds as thumbnails: the arrows, Page Up and Down, Home and End and the
+# wheel go about it, Enter or a click opens one, and Esc or G goes back.
+#
+# A file, or a folder for its gallery, can also be dropped on the window.
 
 use vendor.sdl3;
 use medialib;
@@ -25,6 +28,8 @@ use player.gpu;
 use player.ui;
 use player.play;
 use player.view;
+use player.thumbs;
+use player.gallery;
 
 phi.PhiMedia:Program
 {
@@ -52,6 +57,7 @@ phi.PhiMedia:Program
 	const int ZOOM_IN_BUTTON: 16;
 	const int TURN_BUTTON: 17;
 	const int PAN: 18;              # (dragging the picture)
+	const int GALLERY_BUTTON: 19;
 
 	const int BARS: 64;
 
@@ -92,6 +98,7 @@ phi.PhiMedia:Program
 	f64 full_x: 0.0;
 	f64 open_x: 0.0;
 	f64 loop_x: 0.0;
+	f64 gallery_x: 0.0;
 	# a picture's
 	f64 previous_x: 0.0;
 	f64 next_x: 0.0;
@@ -123,6 +130,8 @@ phi.PhiMedia:Program
 	lock open_lock;
 	str pending: '';
 	bln has_pending: false;
+	str current: '';                # the file that's open, or was to be
+	bln gallery_paused: false;      # the video was stopped while the gallery's shown
 	bln dialog_open: false;
 	bln loading: false;
 	str loading_name: '';
@@ -143,6 +152,9 @@ phi.PhiMedia:Program
 	str shot_keys: '';              # (events sent once the file's open: see Script)
 	u64 script_at: 0;
 	u64 started_ms: 0;
+	u64 gallery_at: 0;
+	u64 gallery_ms: 0;              # (how long the thumbnails took, for --shot)
+	bln gallery_busy: false;        # (thumbnails are coming, or it's scrolling)
 
 	f32 levels[64];
 	f32 shown_levels[64];
@@ -150,6 +162,13 @@ phi.PhiMedia:Program
 
 	# ---------------------------------------------------------------- start
 
+	# (a helper the gallery started, not the player)
+	str asked_: '';
+	asked_ is (OS.Arguments);
+	if (Thumbs.Asked: asked_)
+		call Thumbs.Work;
+		exit 0;
+	;;
 	bln named: (SDL.SetAppMetadata: 'PHI Media' '1.0' 'org.phi.media');
 	if not (SDL.Init: SDL.INIT_VIDEO | SDL.INIT_AUDIO)
 		log 'PHI Media: SDL: ' (SDL.GetError) '\n';
@@ -206,8 +225,15 @@ phi.PhiMedia:Program
 			call Script;
 		;;
 		call Play.Update;
-		if (View.Update: (SDL.GetTicks))
+		if (View.Update: (SDL.GetTicks)) and not Gallery.shown
 			dirty is true;
+		;;
+		if Gallery.shown and Gpu.width > 0
+			gallery_busy is (Gallery.Update: (SDL.GetTicks) Gpu.width Gpu.height s);
+			if gallery_busy
+				dirty is true;
+				gallery_ms is (SDL.GetTicks) - gallery_at;
+			;;
 		;;
 		call Tick;
 		if (Busy) or dirty
@@ -229,6 +255,7 @@ phi.PhiMedia:Program
 			;;
 		;;
 	;;
+	call Gallery.Stop;
 	call Play.Close;
 	call View.Close;
 	call Gpu.Stop;
@@ -271,6 +298,7 @@ phi.PhiMedia:Program
 	# Whether frames are to be drawn without waiting for something to happen.
 	[Busy: : bln]
 		if Play.playing or Play.holding or loading or dragging is not NOTHING or shot_ms > 0 return true;
+		if Gallery.shown and gallery_busy return true;
 		u64 now: (SDL.GetTicks);
 		if now < osd_until + 300 or now < flash_at + 700 or click_at is not 0 return true;
 		if bar_alpha > 0.001 and bar_alpha < 0.999 return true;
@@ -364,7 +392,7 @@ phi.PhiMedia:Program
 	[end: n]
 
 	# Sends SDL the events shot_keys names, as a keyboard and a mouse would: > and < Right and Left, e and h
-	# End and Home, u and d Up and Down, s Space, W and V the wheel up and down where the mouse is, G a drag of
+	# End and Home, u and d Up and Down, s Space, n Enter, D Page Down, W and V the wheel up and down where the mouse is, G a drag of
 	# 200 left and 100 up, F a click on the picture, a . half a second's wait, and any other itself.
 	[Script]
 		str keys: '';
@@ -432,6 +460,12 @@ phi.PhiMedia:Program
 				is 's'
 					key is SDL.SDLK_SPACE;
 				;;
+				is 'n'
+					key is SDL.SDLK_RETURN;
+				;;
+				is 'D'
+					key is SDL.SDLK_PAGEDOWN;
+				;;
 				else
 				;;
 			;;
@@ -464,6 +498,15 @@ phi.PhiMedia:Program
 			exit 1;
 		;;
 		int wrote: (OS.WriteFile: shot_path pixels Gpu.capture_w * Gpu.capture_h * 4);
+		if Gallery.shown
+			int ready: 0;
+			while int i: 0; i < Gallery.files; i++;
+				if Gallery.states:i is Gallery.READY
+					ready++;
+				;;
+			;;
+			log 'gallery of ' Gallery.files ' ready ' ready ' picked ' Gallery.picked ' opened ' Gallery.opened ' scroll ' Gallery.scroll as int ' columns ' Gallery.columns ' ms ' gallery_ms '\n';
+		;;
 		if View.loaded
 			u32 index: 0;
 			if View.a is not 0
@@ -505,6 +548,13 @@ phi.PhiMedia:Program
 			return;
 		;;
 		loading is false;
+		if (Gallery.IsFolder: file)
+			call ShowGallery: file;
+			return;
+		;;
+		current is file;
+		gallery_paused is false;
+		call Gallery.Hide;
 		if (View.Is: file)
 			call Play.Close;
 			bln good: (View.Open: file);
@@ -612,7 +662,10 @@ phi.PhiMedia:Program
 			if wheel.direction is 1
 				turn is 0.0 - turn;
 			;;
-			if View.loaded
+			if Gallery.shown
+				call Gallery.Rows: 0.0 - turn * 0.7;
+			;;
+			elif View.loaded
 				if turn is not 0.0
 					call View.Zoom: (Float.Pow: 1.2 turn) mouse_x mouse_y w h;
 				;;
@@ -640,7 +693,10 @@ phi.PhiMedia:Program
 		bln ctrl: (mods & SDL.KMOD_CTRL) is not 0;
 		bln shift: (mods & SDL.KMOD_SHIFT) is not 0;
 		moved_ms is (SDL.GetTicks);
-		if View.loaded
+		if Gallery.shown
+			if (GalleryKey: key) return;
+		;;
+		elif View.loaded
 			if (PictureKey: key) return;
 		;;
 		if key is SDL.SDLK_SPACE or key is SDL.SDLK_K
@@ -689,6 +745,11 @@ phi.PhiMedia:Program
 				call ToggleFullscreen;
 			;;
 		;;
+		elif key is SDL.SDLK_G
+			if not again
+				call OpenGallery;
+			;;
+		;;
 		elif key is SDL.SDLK_O
 			call OpenDialog;
 		;;
@@ -713,6 +774,97 @@ phi.PhiMedia:Program
 			;;
 		;;
 	[end]
+
+	# ---- the gallery
+
+	# of the folder of what's open, or of the pictures' folder if nothing is
+	[OpenGallery]
+		if loading return;
+		str where: '';
+		where is current;
+		if View.loaded
+			where is View.path;         # (it may have been stepped on from what was asked for)
+		;;
+		if where.len is 0
+			ptr<u8> pictures: (SDL.GetUserFolder: SDL.FOLDER_PICTURES);
+			if pictures is 0 return;
+			where is pictures;
+		;;
+		call ShowGallery: where;
+	[end]
+
+	[ShowGallery: ptr<u8> where: 0;]
+		call Gallery.Show: where;
+		gallery_at is (SDL.GetTicks);
+		dragging is NOTHING;
+		click_at is 0;
+		if Play.has_video and (Play.playing or Play.holding)
+			# (a video's stopped while it can't be seen; a sound goes on)
+			call Play.Pause;
+			gallery_paused is true;
+		;;
+		dirty is true;
+	[end]
+
+	# back to what was open
+	[CloseGallery]
+		call Gallery.Hide;
+		if gallery_paused and Play.loaded
+			call Play.Resume;
+		;;
+		gallery_paused is false;
+		moved_ms is (SDL.GetTicks);
+		dirty is true;
+	[end]
+
+	[Choose: int i: -1;]
+		if i < 0 or i >= Gallery.files return;
+		Gallery.picked is i;
+		if i is Gallery.opened and (View.loaded or Play.loaded)
+			call CloseGallery;
+			return;
+		;;
+		str file: '';
+		call Gallery.PathOf: i file;
+		call Request: file;
+	[end]
+
+	# a key while the gallery's shown: true if it means something there
+	[GalleryKey: u32 key: 0; : bln]
+		if key is SDL.SDLK_G or key is SDL.SDLK_ESCAPE or key is SDL.SDLK_BACKSPACE
+			call CloseGallery;
+		;;
+		elif key is SDL.SDLK_RETURN or key is SDL.SDLK_KP_ENTER or key is SDL.SDLK_SPACE
+			call Choose: Gallery.picked;
+		;;
+		elif key is SDL.SDLK_LEFT
+			call Gallery.Pick: -1;
+		;;
+		elif key is SDL.SDLK_RIGHT
+			call Gallery.Pick: 1;
+		;;
+		elif key is SDL.SDLK_UP
+			call Gallery.Pick: 0 - Gallery.columns;
+		;;
+		elif key is SDL.SDLK_DOWN
+			call Gallery.Pick: Gallery.columns;
+		;;
+		elif key is SDL.SDLK_PAGEUP
+			call Gallery.PickAt: Gallery.picked - (Gallery.Windowful);
+		;;
+		elif key is SDL.SDLK_PAGEDOWN
+			call Gallery.PickAt: Gallery.picked + (Gallery.Windowful);
+		;;
+		elif key is SDL.SDLK_HOME
+			call Gallery.PickAt: 0;
+		;;
+		elif key is SDL.SDLK_END
+			call Gallery.PickAt: Gallery.files - 1;
+		;;
+		elif key is SDL.SDLK_F or key is SDL.SDLK_F11 or key is SDL.SDLK_O or key is SDL.SDLK_Q or key is SDL.SDLK_W
+			return false;           # (as they are anywhere)
+		;;
+	[end: true]
 
 	# a key that means something else with a picture: true if it's one
 	[PictureKey: u32 key: 0; : bln]
@@ -780,6 +932,13 @@ phi.PhiMedia:Program
 		mouse_x is x;
 		mouse_y is y;
 		mouse_in is true;
+		if Gallery.shown
+			if Gallery.bar_held
+				call Gallery.DragBar: y;
+			;;
+			hover is NOTHING;
+			return;
+		;;
 		if dragging is SEEK
 			drag_fraction is (Fraction: x seek_x0 seek_x1);
 			u64 now: (SDL.GetTicks);
@@ -803,8 +962,24 @@ phi.PhiMedia:Program
 	[end: f]
 
 	[Press: u8 clicks: 1;]
+		if Gallery.shown
+			if loading return;
+			if (Gallery.OverClose: mouse_x mouse_y)
+				call CloseGallery;
+			;;
+			elif (Gallery.OverBar: mouse_x mouse_y)
+				call Gallery.GrabBar: mouse_y;
+			;;
+			else
+				call Choose: (Gallery.At: mouse_x mouse_y);
+			;;
+			return;
+		;;
 		int what: (Under: mouse_x mouse_y);
 		when what
+			is GALLERY_BUTTON
+				call OpenGallery;
+			;;
 			is SEEK
 				if Play.loaded and Play.duration_us > 0
 					dragging is SEEK;
@@ -888,6 +1063,7 @@ phi.PhiMedia:Program
 	[end]
 
 	[Release]
+		Gallery.bar_held is false;
 		if dragging is SEEK
 			call Play.Seek: ((Play.duration_us as f64) * drag_fraction) as i64;
 		;;
@@ -910,6 +1086,7 @@ phi.PhiMedia:Program
 				if (Near: x zoom_text_x q * 1.4) return ZOOM_TEXT;
 				if (Near: x zoom_in_x q) return ZOOM_IN_BUTTON;
 				if (Near: x turn_x q) return TURN_BUTTON;
+				if (Near: x gallery_x q) return GALLERY_BUTTON;
 				if (Near: x full_x q) return FULL_BUTTON;
 				if (Near: x open_x q) return OPEN_BUTTON;
 			;;
@@ -932,6 +1109,7 @@ phi.PhiMedia:Program
 			if (Near: x full_x r) return FULL_BUTTON;
 			if (Near: x open_x r) return OPEN_BUTTON;
 			if (Near: x loop_x r) return LOOP_BUTTON;
+			if gallery_x > 0.0 and (Near: x gallery_x r) return GALLERY_BUTTON;
 			if x >= slider_x0 - 6.0 * s and x <= slider_x1 + 6.0 * s return VOLUME_SLIDER;
 		;;
 	[end: CONTROLS]
@@ -1081,7 +1259,7 @@ phi.PhiMedia:Program
 				bar_alpha is target;
 			;;
 		;;
-		bln hide: not show and (Fullscreen) and bar_alpha <= 0.0;
+		bln hide: not show and not Gallery.shown and (Fullscreen) and bar_alpha <= 0.0;
 		if hide and not cursor_hidden
 			bln hid: (SDL.HideCursor);
 			cursor_hidden is true;
@@ -1097,6 +1275,10 @@ phi.PhiMedia:Program
 	[Draw]
 		call Layout;
 		bln fresh: (Play.Present: video_yuv);
+		if Gallery.shown
+			call DrawGallery;
+			return;
+		;;
 		if View.loaded and not loading
 			call DrawPicture;
 			call DrawOsd;
@@ -1137,6 +1319,10 @@ phi.PhiMedia:Program
 		full_x is w - m - button_r + 4.0 * s;
 		open_x is full_x - button_r * 2.0;
 		loop_x is open_x - button_r * 2.0;
+		gallery_x is loop_x - button_r * 2.0;
+		if gallery_x - button_r < time_x + 130.0 * s
+			gallery_x is 0.0;               # (no room for it in a narrow window: G still does)
+		;;
 		if View.loaded
 			bar_top is h - 64.0 * s;
 			previous_x is play_x;
@@ -1145,7 +1331,25 @@ phi.PhiMedia:Program
 			zoom_text_x is zoom_out_x + button_r * 2.5;
 			zoom_in_x is zoom_text_x + button_r * 2.5;
 			turn_x is zoom_in_x + button_r * 2.4;
+			gallery_x is open_x - button_r * 2.0;
 		;;
+	[end]
+
+	[DrawGallery]
+		f64 x: mouse_x;
+		if not mouse_in
+			x is -1.0;
+		;;
+		call Gallery.Draw: x mouse_y;
+		if loading
+			f64 wide: (Ui.Measure: Ui.BODY ('Opening ' loading_name '…')) + 40.0 * s;
+			if wide > w - 40.0 * s
+				wide is w - 40.0 * s;
+			;;
+			call Ui.RoundRect: (w - wide) / 2.0 h / 2.0 - 20.0 * s (w + wide) / 2.0 h / 2.0 + 20.0 * s 20.0 * s 0xE6202128;
+			call Ui.TextCentred: Ui.BODY w / 2.0 h / 2.0 + 5.0 * s ('Opening ' loading_name '…') 0xFFFFFFFF (wide - 30.0 * s) as int;
+		;;
+		call DrawOsd;
 	[end]
 
 	[DrawPicture]
@@ -1181,6 +1385,7 @@ phi.PhiMedia:Program
 		;;
 		call Button: FULL_BUTTON full_x screen_icon a false;
 		call Button: OPEN_BUTTON open_x Ui.OPEN a false;
+		call Button: GALLERY_BUTTON gallery_x Ui.GRID a false;
 	[end]
 
 	[DrawBackdrop]
@@ -1300,7 +1505,7 @@ phi.PhiMedia:Program
 		if Play.error.len > 0
 			call Ui.TextCentred: Ui.BODY cx big_y1 + 40.0 * s Play.error 0xFFFF7070 w - (60.0 * s) as int;
 		;;
-		call Ui.TextCentred: Ui.SMALL cx h - 28.0 * s 'Space play/pause  ·  Left/Right seek  ·  Up/Down volume  ·  F full screen  ·  O open' 0x66FFFFFF w - (40.0 * s) as int;
+		call Ui.TextCentred: Ui.SMALL cx h - 28.0 * s 'Space play/pause  ·  Left/Right seek  ·  Up/Down volume  ·  F full screen  ·  G gallery  ·  O open' 0x66FFFFFF w - (40.0 * s) as int;
 	[end]
 
 	[DrawTop]
@@ -1409,6 +1614,9 @@ phi.PhiMedia:Program
 		;;
 		call Button: FULL_BUTTON full_x screen_icon a false;
 		call Button: OPEN_BUTTON open_x Ui.OPEN a false;
+		if gallery_x > 0.0
+			call Button: GALLERY_BUTTON gallery_x Ui.GRID a false;
+		;;
 		call Button: LOOP_BUTTON loop_x Ui.LOOP a Play.looping;
 	[end]
 

@@ -1,0 +1,905 @@
+# PHI Media's gallery: the pictures, videos and sounds of a folder as thumbnails, to choose one from.
+#
+#   call Gallery.Show: path;              # its folder (or the folder it is), with it picked out
+#   if (Gallery.Update: now w h s) ...    # each frame while it's shown: true if it's to be drawn again
+#   call Gallery.Draw: mouse_x mouse_y;
+#   int i: (Gallery.At: x y);             # the file there, or -1
+#   call Gallery.PathOf: i path;
+#
+# Helpers make the thumbnails (player/thumbs.phi), each with a thread here that asks it for one after another:
+# what's in sight first, then what's a little further on. They're kept in a few big textures, CELLS of them in
+# all; when those are full, the one longest out of sight makes way, and is made again if it's come back to.
+
+use vendor.sdl3;
+use vendor.vulkan;
+use memory.mem;
+use user.threads;
+use player.gpu;
+use player.ui;
+use player.view;
+use player.thumbs;
+
+struct.GalleryHelper
+{
+	int state;                      # Gallery.IDLE, ASKED, GIVEN or REFUSED
+	int file;
+	u32 folder_n;                   # (which folder it was asked about)
+	int kind;
+	ptr<u8> path;                   # (MOST_PATH bytes)
+	int path_n;
+	i64 length_ms;
+	ptr<u8> got;                    # HEAD bytes, and the pixels
+	ptr<SDL_Process> process;
+	u64 used_ms;
+}
+
+phi.Gallery:Library
+{
+	const int MOST_FILES: 20000;
+	const int HELPERS: 6;
+	const int MOST_PATH: 16384;
+
+	# thumbnails kept: PAGES textures of ACROSS by DOWN
+	const int PAGES: 5;
+	const int ACROSS: 8;
+	const int DOWN: 10;
+	const int CELLS: 400;
+
+	# a file's thumbnail
+	const int NONE: 0;
+	const int COMING: 1;
+	const int READY: 2;
+	const int FAILED: 3;
+
+	# a helper
+	const int IDLE: 0;
+	const int ASKED: 1;
+	const int GIVEN: 2;
+	const int REFUSED: 3;
+
+	const u32 ACCENT: 0xFF5B8CFF;
+
+	bln shown: false;
+	str folder: '';                     # ends with a /
+	str title: '';
+	str counts: '';
+
+	# the files, in order
+	ptr<u8> names: 0;                   # one after another, each ended by a 0
+	int names_used: 0;
+	int names_room: 0;
+	int starts[20000];
+	int files: 0;
+	u8 kinds[20000];                    # Thumbs.PICTURE, VIDEO or SOUND
+	u8 states[20000];
+	int cells[20000];
+	i64 lengths[20000];
+	u32 folder_n: 0;                    # counts folders, so a thumbnail that comes too late isn't put in the wrong one
+
+	ptr<GpuTexture> pages[5];
+	int cell_file[400];                 # -1: free
+	u64 cell_seen[400];
+	u64 frame: 0;
+
+	# the helpers, and what they share with their threads (under lock_)
+	lock lock_;
+	GalleryHelper helpers[6];
+	int started: 0;
+	int most: 2;
+	bln quit: false;
+
+	# how it's laid out
+	int picked: -1;                     # the one the keys are at
+	int opened: -1;                     # the one that's open
+	f64 s: 1.0;
+	int w: 0;
+	int h: 0;
+	int columns: 1;
+	f64 margin: 0.0;
+	f64 gap: 0.0;
+	f64 top: 0.0;
+	f64 tile_w: 1.0;
+	f64 tile_h: 1.0;
+	f64 row_h: 1.0;
+	f64 scroll: 0.0;
+	f64 target: 0.0;
+	bln settle: false;                  # (shown afresh: straight to what's picked)
+	u64 last_ms: 0;
+	bln bar_held: false;
+	f64 bar_grip: 0.0;
+
+	# ---------------------------------------------------------------- the folder
+
+	# by a name's ending: Thumbs.PICTURE, VIDEO or SOUND, or -1
+	[Kind: ptr<u8> file: 0; : int]
+		if (View.Named: file) return Thumbs.PICTURE;
+		int dot: -1;
+		int n: 0;
+		while file:n is not 0
+			if file:n is '.'
+				dot is n;
+			;;
+			n++;
+		;;
+		if dot < 0 or n - dot > 6 return -1;
+		str ending: '';
+		while int i: dot + 1; i < n; i++;
+			ending++ (View.Small: file:i) as u8 as chr;
+		;;
+		str videos: 'mp4' 'm4v' 'mov' 'webm' 'mkv' 'avi' 'ts' 'm2ts' 'mts' 'mpg' 'mpeg' 'vob' 'm2v' 'm1v' 'h264' '264' '3gp';
+		while int i: 0; i < videos.len; i++;
+			if ending is videos:i return Thumbs.VIDEO;
+		;;
+		str sounds: 'mp3' 'mp2' 'mp1' 'mpa' 'm4a' 'aac' 'adts' 'latm' 'ac3' 'eac3' 'ec3' 'flac' 'ogg' 'oga' 'opus' 'wav' 'mka';
+		while int i: 0; i < sounds.len; i++;
+			if ending is sounds:i return Thumbs.SOUND;
+		;;
+	[end: -1]
+
+	[IsFolder: ptr<u8> path: 0; : bln]
+		SDL_PathInfo info;
+		if not (SDL.GetPathInfo: path addr info) return false;
+	[end: info.type is SDL.PATHTYPE_DIRECTORY]
+
+	# the gallery of a folder, or of the one a file's in, with that file picked out
+	[Show: ptr<u8> path: 0;]
+		int cut: -1;
+		int n: 0;
+		while path:n is not 0
+			if path:n is '/'
+				cut is n;
+			;;
+			n++;
+		;;
+		bln all: (IsFolder: path);
+		if all
+			cut is n - 1;
+		;;
+		str old: '';
+		old is folder;
+		folder is '';
+		while int i: 0; i <= cut; i++;
+			folder++ path:i as chr;
+		;;
+		if cut < 0
+			folder is './';
+		;;
+		if all and path:(n - 1) is not '/'
+			folder++ '/';
+		;;
+		call List: (old is folder);
+		call Name;
+		opened is -1;
+		if not all
+			while int i: 0; i < files; i++;
+				if (View.Same: names + starts:i path + cut + 1)
+					opened is i;
+					break;
+				;;
+			;;
+		;;
+		picked is opened;
+		if picked < 0 and files > 0
+			picked is 0;
+		;;
+		shown is true;
+		settle is true;
+		bar_held is false;
+		last_ms is (SDL.GetTicks);
+		call Start;
+	[end]
+
+	[Hide]
+		shown is false;
+		bar_held is false;
+	[end]
+
+	# the folder's files. If it's the folder shown last and its names haven't changed, its thumbnails still do.
+	[List: bln again: false;]
+		ptr<u8> old: names;
+		int old_used: names_used;
+		names is 0;
+		names_used is 0;
+		names_room is 0;
+		files is 0;
+		bln ok: (SDL.EnumerateDirectory: folder addr foreign Found 0);
+		bln same: again and old_used is names_used;
+		while int i: 0; same and i < names_used; i++;
+			if old:i is not names:i
+				same is false;
+			;;
+		;;
+		if old is not 0
+			free old;
+		;;
+		# (a Shell sort: a folder of thousands is no trouble)
+		int by: files / 2;
+		while by > 0
+			while int j: by; j < files; j++;
+				int x: starts:j;
+				int k: j;
+				while k >= by
+					if not (View.Before: names + x names + starts:(k - by))
+						break;
+					;;
+					starts:k is starts:(k - by);
+					k-- by;
+				;;
+				starts:k is x;
+			;;
+			by is by / 2;
+		;;
+		while int i: 0; i < files; i++;
+			kinds:i is (Kind: names + starts:i) as u8;
+		;;
+		if same return;
+		locked lock_
+			folder_n++;
+		;;
+		while int i: 0; i < files; i++;
+			states:i is NONE as u8;
+			cells:i is -1;
+			lengths:i is 0;
+		;;
+		while int i: 0; i < CELLS; i++;
+			cell_file:i is -1;
+			cell_seen:i is 0;
+		;;
+	[end]
+
+	# SDL calls this for each file in the folder; 0 says to go on
+	[Found: ptr<u8> data: 0; ptr<u8> from: 0; ptr<u8> file: 0; : int]
+		if files >= MOST_FILES or file:0 is '.' or (Kind: file) < 0 return 0;
+		int n: 0;
+		while file:n is not 0
+			n++;
+		;;
+		if names_used + n + 1 > names_room
+			int room: (names_used + n + 1) * 2 + 4096;
+			ptr<u8> grown: new u8[room];
+			if grown is 0 return 0;
+			if names is not 0
+				call Mem.Copy: grown names names_used;
+				free names;
+			;;
+			names is grown;
+			names_room is room;
+		;;
+		starts:files is names_used;
+		call Mem.Copy: names + names_used file n + 1;
+		names_used++ n + 1;
+		files++;
+	[end: 0]
+
+	# its title, and what's in it, in words
+	[Name]
+		int n: folder.len - 1;
+		int from: 0;
+		while int i: 0; i < n; i++;
+			if folder:i is '/'
+				from is i + 1;
+			;;
+		;;
+		title is '';
+		while int i: from; i < n; i++;
+			title++ folder:i as chr;
+		;;
+		if title.len is 0 or title is '.'
+			title is 'Gallery';
+		;;
+		int many[3];
+		many:0 is 0;
+		many:1 is 0;
+		many:2 is 0;
+		while int i: 0; i < files; i++;
+			many:(kinds:i)++;
+		;;
+		str one: 'picture' 'video' 'sound';
+		counts is '';
+		while int i: 0; i < 3; i++;
+			if many:i > 0
+				if counts.len > 0
+					counts++ '  ·  ';
+				;;
+				counts++ many:i ' ' one:i;
+				if many:i > 1
+					counts++ 's';
+				;;
+			;;
+		;;
+	[end]
+
+	[PathOf: int i: 0; str path;]
+		path is folder;
+		path++ names + starts:i;
+	[end]
+
+	# ---------------------------------------------------------------- the helpers
+
+	[Start]
+		if started > 0 return;
+		most is (SDL.GetNumLogicalCPUCores) / 3;
+		if most < 2
+			most is 2;
+		;;
+		if most > HELPERS
+			most is HELPERS;
+		;;
+		while started < most
+			helpers:started.state is IDLE;
+			helpers:started.process is 0;
+			helpers:started.got is new u8[Thumbs.HEAD + Thumbs.W * Thumbs.H * 4];
+			helpers:started.path is new u8[MOST_PATH];
+			if helpers:started.got is 0 or helpers:started.path is 0 return;
+			int t: (Threads.Start: addr HelperThread started StackSize.HUGE);
+			if t < 0 return;
+			started++;
+		;;
+	[end]
+
+	# when the program ends: the helpers are stopped (and would stop themselves, finding nobody there)
+	[Stop]
+		locked lock_
+			quit is true;
+		;;
+		while int i: 0; i < started; i++;
+			ptr<SDL_Process> p: helpers:i.process;
+			if p is not 0
+				bln killed: (SDL.KillProcess: p true);
+			;;
+		;;
+	[end]
+
+	# asks one helper for what's wanted of it, and waits for it
+	[HelperThread: int i: 0;]
+		ptr<GalleryHelper> me: addr helpers:i;
+		while true
+			bln wanted: false;
+			bln over: false;
+			locked lock_
+				wanted is (me.state is ASKED);
+				over is quit;
+			;;
+			if over return;
+			if not wanted
+				if me.process is not 0 and (SDL.GetTicks) - me.used_ms > 10000
+					# (nothing's been wanted for a while: not kept for nothing)
+					call End: me;
+				;;
+				call SDL.Delay: 4;
+				continue;
+			;;
+			bln good: (Ask: me);
+			me.used_ms is (SDL.GetTicks);
+			locked lock_
+				me.state is REFUSED;
+				if good
+					me.state is GIVEN;
+				;;
+			;;
+		;;
+	[end]
+
+	[End: ptr<GalleryHelper> me: 0;]
+		if me.process is 0 return;
+		bln killed: (SDL.KillProcess: me.process true);
+		int code: 0;
+		bln gone: (SDL.WaitProcess: me.process true addr code);
+		ptr<SDL_Process> p: me.process;
+		me.process is 0;
+		call SDL.DestroyProcess: p;
+	[end]
+
+	# a file's thumbnail from a helper, started if need be; false if there's none to be had
+	[Ask: ptr<GalleryHelper> me: 0; : bln]
+		if me.process is 0
+			ptr<u8> args[3];
+			args:0 is '/proc/self/exe';
+			args:1 is '--thumbs';
+			args:2 is 0;
+			me.process is (SDL.CreateProcess: addr args true);
+			if me.process is 0 return false;
+		;;
+		ptr<SDL_IOStream> to: (SDL.GetProcessInput: me.process);
+		ptr<SDL_IOStream> from: (SDL.GetProcessOutput: me.process);
+		u32 asking[2];
+		asking:0 is me.path_n as u32;
+		asking:1 is me.kind as u32;
+		if not (Give: to addr asking 8) or not (Give: to me.path me.path_n)
+			call End: me;
+			return false;
+		;;
+		bln there: (Get: from me.got Thumbs.HEAD);
+		ptr<u32> head: me.got as ptr<u32>;
+		if there
+			there is (head:0 is Thumbs.MAGIC);
+		;;
+		if there and head:1 is 1
+			there is (Get: from me.got + Thumbs.HEAD Thumbs.W * Thumbs.H * 4);
+		;;
+		if not there
+			# (it stopped, or took far too long: the next file gets a new one)
+			call End: me;
+			return false;
+		;;
+		me.length_ms is head:2;
+	[end: head:1 is 1]
+
+	[Give: ptr<SDL_IOStream> to: 0; ptr<u8> data: 0; int n: 0; : bln]
+		int sent: 0;
+		u64 until: (SDL.GetTicks) + 5000;
+		while sent < n
+			int k: (SDL.WriteIO: to data + sent (n - sent) as usz) as int;
+			sent++ k;
+			if k is 0
+				if quit or (SDL.GetIOStatus: to) is not SDL.IO_STATUS_NOT_READY or (SDL.GetTicks) > until return false;
+				call SDL.Delay: 1;
+			;;
+		;;
+	[end: true]
+
+	[Get: ptr<SDL_IOStream> from: 0; ptr<u8> data: 0; int n: 0; : bln]
+		int got: 0;
+		u64 until: (SDL.GetTicks) + 30000;
+		while got < n
+			int k: (SDL.ReadIO: from data + got (n - got) as usz) as int;
+			got++ k;
+			if k is 0
+				if quit or (SDL.GetIOStatus: from) is not SDL.IO_STATUS_NOT_READY or (SDL.GetTicks) > until return false;
+				call SDL.Delay: 1;
+			;;
+		;;
+	[end: true]
+
+	# ---------------------------------------------------------------- each frame
+
+	[Update: u64 now: 0; int ww: 0; int wh: 0; f64 scale: 1.0; : bln]
+		frame++;
+		bln again: false;
+		if ww is not w or wh is not h or scale is not s
+			# (another shape: what was in the middle of it still is)
+			bln had: w > 0;
+			f64 middle: 0.0;
+			if had
+				middle is (target + (h - top) / 2.0) / row_h * columns;
+			;;
+			w is ww;
+			h is wh;
+			s is scale;
+			call Layout;
+			if had
+				target is middle / columns * row_h - (h - top) / 2.0;
+				scroll is target;
+			;;
+			again is true;
+		;;
+		if settle
+			settle is false;
+			again is true;
+			target is 0.0;
+			if picked >= 0
+				target is (picked / columns) * row_h - (h - top - row_h) / 2.0;
+			;;
+			call Keep;
+			scroll is target;
+		;;
+		call Keep;
+		f64 dt: (now - last_ms) as f64 / 1000.0;
+		last_ms is now;
+		if dt > 0.05
+			dt is 0.05;
+		;;
+		f64 left: target - scroll;
+		if (Float.Abs: left) < 0.5
+			if left is not 0.0
+				again is true;
+			;;
+			scroll is target;
+		;;
+		else
+			scroll is scroll + left * (1.0 - (Float.Pow: 2.718281828 -16.0 * dt));
+			again is true;
+		;;
+		if (Collect)
+			again is true;
+		;;
+		if (HandOut)
+			again is true;
+		;;
+	[end: again]
+
+	[Layout]
+		margin is 24.0 * s;
+		gap is 14.0 * s;
+		top is 76.0 * s;
+		f64 room: w - margin * 2.0;
+		columns is ((room + gap) / (190.0 * s + gap)) as int;
+		if columns < 1
+			columns is 1;
+		;;
+		tile_w is (room - gap * (columns - 1)) / columns;
+		tile_h is tile_w * Thumbs.H / Thumbs.W;
+		row_h is tile_h + 42.0 * s;
+	[end]
+
+	# how far down it goes
+	[Most: : f64]
+		f64 all: ((files + columns - 1) / columns) * row_h + 8.0 * s - (h - top);
+		if all < 0.0 return 0.0;
+	[end: all]
+
+	[Keep]
+		if target > (Most)
+			target is (Most);
+		;;
+		if target < 0.0
+			target is 0.0;
+		;;
+	[end]
+
+	# what the helpers have made, taken
+	[Collect: : bln]
+		bln any: false;
+		while int i: 0; i < started; i++;
+			int state: IDLE;
+			locked lock_
+				state is helpers:i.state;
+			;;
+			if state is not GIVEN and state is not REFUSED
+				continue;
+			;;
+			any is true;
+			int f: helpers:i.file;
+			if helpers:i.folder_n is folder_n and f < files
+				states:f is FAILED as u8;
+				if state is GIVEN
+					int c: (Room);
+					if c >= 0
+						call Fill: c helpers:i.got + Thumbs.HEAD;
+						cell_file:c is f;
+						cell_seen:c is frame;
+						cells:f is c;
+						states:f is READY as u8;
+						lengths:f is helpers:i.length_ms;
+					;;
+				;;
+			;;
+			locked lock_
+				helpers:i.state is IDLE;
+			;;
+		;;
+	[end: any]
+
+	# a free place, or the one that was seen longest ago
+	[Room: : int]
+		int best: 0;
+		while int c: 0; c < CELLS; c++;
+			if cell_file:c < 0 return c;
+			if cell_seen:c < cell_seen:best
+				best is c;
+			;;
+		;;
+		int f: cell_file:best;
+		states:f is NONE as u8;
+		cells:f is -1;
+		cell_file:best is -1;
+	[end: best]
+
+	[Fill: int c: 0; ptr<u8> pixels: 0;]
+		int page: c / (ACROSS * DOWN);
+		int at_: c % (ACROSS * DOWN);
+		if pages:page is 0
+			pages:page is (Gpu.NewTexture: ACROSS * Thumbs.W DOWN * Thumbs.H Vk.FORMAT_B8G8R8A8_UNORM);
+		;;
+		ptr<GpuTexture> t: pages:page;
+		int x: at_ % ACROSS * Thumbs.W;
+		int y: at_ / ACROSS * Thumbs.H;
+		while int row: 0; row < Thumbs.H; row++;
+			call Mem.Copy: t.pixels as ptr<u8> + ((y + row) * t.w + x) * 4 pixels + row * Thumbs.W * 4 Thumbs.W * 4;
+		;;
+		call Gpu.Changed: t y y + Thumbs.H;
+	[end]
+
+	# the helpers with nothing to do given the next that's wanted: true while anything's being made
+	[HandOut: : bln]
+		bln any: false;
+		int first: (scroll / row_h) as int * columns;
+		int in_sight: (((h - top) / row_h) as int + 2) * columns;
+		int next_: first;
+		# (as many again on from there, and as many before)
+		int order: 0;
+		while int i: 0; i < started; i++;
+			int state: IDLE;
+			locked lock_
+				state is helpers:i.state;
+			;;
+			if state is not IDLE
+				any is true;
+				continue;
+			;;
+			int f: -1;
+			while f < 0 and order < 3
+				int stop: first + in_sight * 2;
+				if order is 0
+					stop is first + in_sight;
+				;;
+				if order is 2
+					stop is first;
+				;;
+				if stop > files
+					stop is files;
+				;;
+				while next_ < stop
+					if states:next_ is NONE and kinds:next_ is not Thumbs.SOUND
+						f is next_;
+						break;
+					;;
+					next_++;
+				;;
+				if f < 0
+					order++;
+					if order is 2
+						next_ is first - in_sight;
+						if next_ < 0
+							next_ is 0;
+						;;
+					;;
+				;;
+			;;
+			if f < 0 return any;
+			any is true;
+			states:f is COMING as u8;
+			helpers:i.file is f;
+			helpers:i.folder_n is folder_n;
+			helpers:i.kind is kinds:f;
+			str path: '';
+			call PathOf: f path;
+			if path.len >= MOST_PATH
+				states:f is FAILED as u8;
+				return true;
+			;;
+			helpers:i.path_n is path.len;
+			call Mem.Copy: helpers:i.path addr path path.len;
+			locked lock_
+				helpers:i.state is ASKED;
+			;;
+		;;
+	[end: any]
+
+	# ---------------------------------------------------------------- moving about
+
+	[At: f64 x: 0.0; f64 y: 0.0; : int]
+		if y < top or x < margin or x >= w - margin return -1;
+		int column: ((x - margin) / (tile_w + gap)) as int;
+		if column >= columns or x - margin - column * (tile_w + gap) > tile_w return -1;
+		f64 down: y - top + scroll;
+		if down < 0.0 return -1;
+		int row: (down / row_h) as int;
+		if down - row * row_h > row_h - gap return -1;
+		int i: row * columns + column;
+		if i >= files return -1;
+	[end: i]
+
+	[ScrollBy: f64 by: 0.0;]
+		target is target + by;
+		call Keep;
+	[end]
+
+	[Rows: f64 rows: 1.0;]
+		call ScrollBy: rows * row_h;
+	[end]
+
+	# the keys' place moved, and brought into sight
+	[Pick: int by: 0;]
+		if files is 0 return;
+		int to: picked + by;
+		if (by is columns or by is 0 - columns) and (to < 0 or to >= files)
+			# (down from the last whole row: to the end of the one that isn't)
+			if by < 0 or picked / columns is (files - 1) / columns return;
+			to is files - 1;
+		;;
+		call PickAt: to;
+	[end]
+
+	[PickAt: int to: 0;]
+		if to >= files
+			to is files - 1;
+		;;
+		if to < 0
+			to is 0;
+		;;
+		picked is to;
+		f64 y: (picked / columns) * row_h;
+		f64 room: h - top;
+		if y < target
+			target is y;
+		;;
+		if y + row_h > target + room
+			target is y + row_h - room;
+		;;
+		call Keep;
+	[end]
+
+	# how many files a windowful is, for Page Up and Down
+	[Windowful: : int]
+		int rows: ((h - top) / row_h) as int;
+		if rows < 1 return columns;
+	[end: rows * columns]
+
+	# the scroll bar: where its handle is, from bar_y to bar_y + its height
+	[BarHeight: : f64]
+		f64 room: h - top - 12.0 * s;
+		f64 tall: room * (h - top) / ((Most) + h - top);
+		if tall < 36.0 * s return 36.0 * s;
+	[end: tall]
+
+	[BarY: : f64]
+		if (Most) <= 0.0 return top;
+	[end: top + (h - top - 12.0 * s - (BarHeight)) * scroll / (Most)]
+
+	[OverBar: f64 x: 0.0; f64 y: 0.0; : bln]
+	[end: (Most) > 0.0 and x >= w - 18.0 * s and y >= top]
+
+	[GrabBar: f64 y: 0.0;]
+		bar_held is true;
+		bar_grip is y - (BarY);
+		if bar_grip < 0.0 or bar_grip > (BarHeight)
+			bar_grip is (BarHeight) / 2.0;
+		;;
+		call DragBar: y;
+	[end]
+
+	[DragBar: f64 y: 0.0;]
+		f64 room: h - top - 12.0 * s - (BarHeight);
+		if room <= 0.0 return;
+		target is (y - bar_grip - top) / room * (Most);
+		call Keep;
+		scroll is target;
+	[end]
+
+	# ---------------------------------------------------------------- drawing
+
+	[CloseX: : f64]
+	[end: w - 38.0 * s]
+
+	[OverClose: f64 x: 0.0; f64 y: 0.0; : bln]
+		f64 dx: x - (CloseX);
+		f64 dy: y - 38.0 * s;
+	[end: dx * dx + dy * dy <= 400.0 * s * s]
+
+	[Draw: f64 mx: -1.0; f64 my: -1.0;]
+		call Ui.Fade: 0 0 w h 0xFF17181F 0xFF0B0B0F;
+		int over: (At: mx my);
+		if (OverBar: mx my) or bar_held
+			over is -1;
+		;;
+		int first: (scroll / row_h) as int * columns;
+		int last: first + (((h - top) / row_h) as int + 2) * columns;
+		if last > files
+			last is files;
+		;;
+		f64 r: 12.0 * tile_w / Thumbs.W;
+		# what's behind them; then the thumbnails, a texture at a time; then what's written on them
+		while int i: first; i < last; i++;
+			f64 x: (TileX: i);
+			f64 y: (TileY: i);
+			if i is picked
+				f64 ring: 3.0 * s;
+				call Ui.RoundRect: x - ring y - ring x + tile_w + ring y + tile_h + ring r + ring ACCENT;
+			;;
+			elif i is over
+				f64 rim: 2.0 * s;
+				call Ui.RoundRect: x - rim y - rim x + tile_w + rim y + tile_h + rim r + rim 0x70FFFFFF;
+			;;
+			call Ui.RoundRect: x y x + tile_w y + tile_h r 0xFF23252E;
+		;;
+		while int page: 0; page < PAGES; page++;
+			if pages:page is 0
+				continue;
+			;;
+			while int i: first; i < last; i++;
+				int c: cells:i;
+				if states:i is not READY or c / (ACROSS * DOWN) is not page
+					continue;
+				;;
+				cell_seen:c is frame;
+				int k: c % (ACROSS * DOWN);
+				f64 x: (TileX: i);
+				f64 y: (TileY: i);
+				# (half a pixel in, so nothing of the next one's mixed in at the edge)
+				f64 u0: ((k % ACROSS) * Thumbs.W + 0.5) / (ACROSS * Thumbs.W);
+				f64 v0: ((k / ACROSS) * Thumbs.H + 0.5) / (DOWN * Thumbs.H);
+				f64 u1: ((k % ACROSS + 1) * Thumbs.W - 0.5) / (ACROSS * Thumbs.W);
+				f64 v1: ((k / ACROSS + 1) * Thumbs.H - 0.5) / (DOWN * Thumbs.H);
+				call Gpu.Quad: pages:page x y x + tile_w y + tile_h u0 v0 u1 v1 0xFFFFFFFF;
+			;;
+		;;
+		while int i: first; i < last; i++;
+			call Label: i i is over;
+		;;
+		if files is 0
+			call Ui.TextCentred: Ui.BODY w / 2.0 h / 2.0 'No pictures, videos or sounds here' 0x99FFFFFF;
+		;;
+		# the top, over what's scrolled under it
+		call Ui.Rect: 0 0 w top - 12.0 * s 0xFF17181F;
+		call Ui.Fade: 0 top - 12.0 * s w top - 2.0 * s 0xFF17181F 0x0017181F;
+		int most_w: w - (110.0 * s) as int;
+		call Ui.Text: Ui.LARGE margin 36.0 * s title 0xFFFFFFFF most_w;
+		call Ui.Text: Ui.SMALL margin 56.0 * s counts 0x99FFFFFF most_w;
+		u32 colour: 0xFFE8E8EC;
+		if (OverClose: mx my)
+			call Ui.Circle: (CloseX) 38.0 * s 19.0 * s 0x26FFFFFF;
+			colour is 0xFFFFFFFF;
+		;;
+		call Ui.Icon: Ui.CLOSE (CloseX) 38.0 * s 0.0 colour;
+		if (Most) > 0.0
+			f64 thick: 3.0 * s;
+			u32 bar: 0x50FFFFFF;
+			if bar_held or (OverBar: mx my)
+				thick is 4.0 * s;
+				bar is 0x90FFFFFF;
+			;;
+			f64 bx: w - 9.0 * s;
+			call Ui.RoundRect: bx - thick (BarY) bx + thick (BarY) + (BarHeight) thick bar;
+		;;
+	[end]
+
+	[TileX: int i: 0; : f64]
+	[end: (Float.Round: margin + (i % columns) * (tile_w + gap))]
+
+	[TileY: int i: 0; : f64]
+	[end: (Float.Round: top + (i / columns) * row_h - scroll + 4.0 * s)]
+
+	[Label: int i: 0; bln over: false;]
+		f64 x: (TileX: i);
+		f64 y: (TileY: i);
+		int kind: kinds:i;
+		if kind is Thumbs.SOUND
+			call Ui.Icon: Ui.BIG_NOTE x + tile_w / 2.0 y + tile_h / 2.0 tile_h * 0.42 0xB05B8CFF;
+		;;
+		elif states:i is FAILED
+			# (one that can't be shown small may still say why when it's opened)
+			int icon: Ui.BIG_PICTURE;
+			if kind is Thumbs.VIDEO
+				icon is Ui.BIG_FILM;
+			;;
+			call Ui.Icon: icon x + tile_w / 2.0 y + tile_h / 2.0 tile_h * 0.38 0x40FFFFFF;
+		;;
+		elif kind is Thumbs.VIDEO and states:i is READY
+			str long_: '';
+			call Time: lengths:i long_;
+			f64 wide: (Ui.Measure: Ui.SMALL long_) + 30.0 * s;
+			f64 x1: x + tile_w - 7.0 * s;
+			f64 y1: y + tile_h - 7.0 * s;
+			call Ui.RoundRect: x1 - wide y1 - 21.0 * s x1 y1 5.0 * s 0xB8000000;
+			call Ui.Icon: Ui.PLAY x1 - wide + 12.0 * s y1 - 10.5 * s 12.0 * s 0xFFFFFFFF;
+			call Ui.Text: Ui.SMALL x1 - wide + 22.0 * s y1 - 6.0 * s long_ 0xFFFFFFFF;
+		;;
+		u32 colour: 0xB8FFFFFF;
+		if over or i is picked
+			colour is 0xFFFFFFFF;
+		;;
+		call Ui.TextCentred: Ui.SMALL x + tile_w / 2.0 y + tile_h + 19.0 * s names + starts:i colour tile_w as int;
+	[end]
+
+	[Time: i64 ms: 0; str text;]
+		i64 all: (ms + 500) / 1000;
+		if all < 1
+			all is 1;
+		;;
+		text is '';
+		i64 minutes: all / 60;
+		if minutes >= 60
+			text++ minutes / 60 ':';
+			minutes is minutes % 60;
+			if minutes < 10
+				text++ '0';
+			;;
+		;;
+		text++ minutes ':';
+		if all % 60 < 10
+			text++ '0';
+		;;
+		text++ all % 60;
+	[end]
+}

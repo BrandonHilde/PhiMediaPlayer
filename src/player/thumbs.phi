@@ -1,0 +1,380 @@
+# PHI Media's thumbnails, made by a helper: this same program, run as `phimedia --thumbs`, which is asked for
+# one after another through its standard input and gives them through its output. The gallery runs several
+# (player/gallery.phi). It's a process, not a thread, because the decoders keep some of what they know in
+# their library, where what's playing has it too; and a file that stops one stops nothing else.
+#
+# Asked: the path's length (4 bytes, lowest first), what it is (4: PICTURE or VIDEO), and the path.
+# Given: MAGIC, 1 if there's a thumbnail, the length in milliseconds (a video's), and 0, 4 bytes each; then, if
+# there is one, W by H pixels of 0xAARRGGBB.
+
+use 'libc.so.6' as ThumbC;
+use vendor.sdl3;
+use imagelib;
+use medialib;
+use memory.mem;
+
+ThumbC.open: ptr<u8> path int flags: int;
+ThumbC.mmap: ptr<u8> place u64 size int protection int flags int fd i64 offset: ptr<u8>;
+ThumbC.munmap: ptr<u8> place u64 size: int;
+ThumbC.close: int fd: int;
+ThumbC.nice: int by: int;
+
+phi.Thumbs:Library
+{
+	const int W: 320;
+	const int H: 240;
+	const int PICTURE: 0;
+	const int VIDEO: 1;
+	const int SOUND: 2;
+	const u32 MAGIC: 0x4D485450;
+	const int HEAD: 16;                     # (what's given before the pixels)
+	const u32 BEHIND: 0xFF5E5F68;           # what's behind a see-through picture
+	const u32 AROUND: 0xFF23252E;           # and round one that doesn't fill it
+
+	u32 made[76800];
+	u32 asking[2];
+	u32 head[4];
+	u64 sums[960];                          # a line's red, green and blue
+	u32 row_sums[960];
+
+	ptr<u8> bytes: 0;                       # the file
+	u64 size: 0;
+	i64 length_ms: 0;
+
+	# asked to be a helper, by the program's arguments
+	[Asked: ptr<u8> args: 0; : bln]
+		str word: '--thumbs';
+		while int i: 0; i < word.len; i++;
+			if args:i is not word:i return false;
+		;;
+	[end: true]
+
+	# the helper's whole life: it ends when nobody's asking any more
+	[Work]
+		int nicer: (ThumbC.nice: 5);
+		call ImageLib.Start;
+		call MediaLib.Start;
+		Img.max_pixels is 250 * 1000 * 1000;
+		Img.avif is addr MdAvif.ForImg;
+		ptr<SDL_IOStream> from: (SDL.IOFromFile: '/dev/stdin' 'rb');
+		ptr<SDL_IOStream> to: (SDL.IOFromFile: '/dev/stdout' 'wb');
+		if from is 0 or to is 0 return;
+		ptr<u8> path: new u8[65536];
+		while true
+			if (SDL.ReadIO: from addr asking 8) is not 8 return;
+			u32 n: asking:0;
+			if n is 0 or n > 65000 return;
+			if (SDL.ReadIO: from path n) is not n return;
+			path:n is 0;
+			length_ms is 0;
+			bln good: (Make: path asking:1 as int);
+			head:0 is MAGIC;
+			head:1 is 0;
+			head:2 is length_ms as u32;
+			head:3 is 0;
+			if good
+				head:1 is 1;
+				call Round;
+			;;
+			if (SDL.WriteIO: to addr head HEAD) is not HEAD return;
+			if good
+				if (SDL.WriteIO: to addr made W * H * 4) is not W * H * 4 return;
+			;;
+			# (SDL calls it a failure that a pipe can't be synced to a disk; if nobody's there, the next write says so)
+			bln flushed: (SDL.FlushIO: to);
+		;;
+	[end]
+
+	# the file's thumbnail, into made
+	[Make: ptr<u8> path: 0; int kind: 0; : bln]
+		i64 long_: (OS.FileSize: path);
+		if long_ <= 0 or long_ > 2000000000 return false;
+		size is long_ as u64;
+		# (mapped, not read: of a film of gigabytes, only what's looked at comes off the disk)
+		int fd: (ThumbC.open: path 0);
+		if fd < 0 return false;
+		bytes is (ThumbC.mmap: 0 size 3 2 fd 0);        # (to read and write, and what's written kept here)
+		int closed: (ThumbC.close: fd);
+		if bytes as i64 is -1
+			bytes is 0;
+			return false;
+		;;
+		bln good: false;
+		if kind is VIDEO
+			good is (OfVideo);
+		;;
+		else
+			good is (OfPicture);
+		;;
+		int unmapped: (ThumbC.munmap: bytes size);
+		bytes is 0;
+	[end: good]
+
+	[OfPicture: : bln]
+		ptr<ImgAnimation> a: (Img.OpenAnimation: bytes size as u32);
+		if a is 0 return false;
+		call Shrink: a.frame.pixels a.w a.h (a.w as f64) / (a.h as f64);
+		call Img.CloseAnimation: a;
+	[end: true]
+
+	# A picture from a tenth of the way in, where a film has usually begun; or, if that's all but black, from
+	# further on, or the brightest of them.
+	[OfVideo: : bln]
+		ptr<MdMedia> m: (MdMedia.Open: bytes size as u32);
+		if m is 0 return false;
+		if not m.has_video or m.vcount is 0
+			call MdMedia.Close: m;
+			return false;
+		;;
+		i64 last: m.duration_us;
+		if last <= 0
+			while u32 i: 0; i < m.vcount; i++;
+				ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+				if p.us > last
+					last is p.us;
+				;;
+			;;
+		;;
+		length_ms is last / 1000;
+		ptr<MdVideo> video: (MdVideo.Open: m);
+		if video is 0
+			call MdMedia.Close: m;
+			return false;
+		;;
+		bln good: false;
+		int best: -1;
+		int best_at: 0;
+		int parts: 10 30 60 0;
+		int tries: 0;
+		while tries < 4
+			if (PictureAt: m video last / 100 * parts:tries)
+				good is true;
+				int light: (Light);
+				if light > best
+					best is light;
+					best_at is tries;
+				;;
+				if light >= 24
+					break;
+				;;
+			;;
+			tries++;
+		;;
+		if good and tries is 4 and best_at is not 3
+			good is (PictureAt: m video last / 100 * parts:best_at);
+		;;
+		call MdVideo.Free: video;
+		call MdMedia.Close: m;
+	[end: good]
+
+	# the first picture from the last key frame at or before a time, into made
+	[PictureAt: ptr<MdMedia> m: 0; ptr<MdVideo> video: 0; i64 us: 0; : bln]
+		u32 k: 0;
+		while u32 i: 0; i < m.vcount; i++;
+			ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;
+			if (p.flags & MdMedia.KEY) is not 0 and p.us <= us
+				k is i;
+			;;
+		;;
+		call video.Reset;
+		# (a stream may hold some back to put them in order, but never this many)
+		u32 stop: k + 120;
+		bln flushed: false;
+		while not (video.Peek)
+			if k < m.vcount and k < stop
+				ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+				int r: (video.Decode: p);
+				k++;
+				continue;
+			;;
+			if flushed return false;
+			call video.Flush;
+			flushed is true;
+		;;
+		if not (video.Take) return false;
+		if video.w <= 0 or video.h <= 0 return false;
+		ptr<u32> pixels: new u32[video.w * video.h];
+		if pixels is 0 return false;
+		call video.ToArgb: pixels;
+		f64 shape: (video.w as f64) / (video.h as f64);
+		if video.aspect_w > 0 and video.aspect_h > 0
+			shape is (video.aspect_w as f64) / (video.aspect_h as f64);
+		;;
+		call Shrink: pixels video.w video.h shape;
+		free pixels;
+	[end: true]
+
+	# how light made is, 0 to 255
+	[Light: : int]
+		u64 sum: 0;
+		while int i: 0; i < W * H; i++;
+			u32 c: made:i;
+			sum++ ((c >> 16) & 255) + ((c >> 8) & 255) * 2 + (c & 255);
+		;;
+	[end: (sum / (W * H * 4)) as int]
+
+	# A picture sw by sh, to be shown shape times as wide as it's high, into made: its middle, filling it; or the
+	# whole of it, if it's smaller than that.
+	[Shrink: ptr<u32> s: 0; int sw: 1; int sh: 1; f64 shape: 1.0;]
+		while int i: 0; i < W * H; i++;
+			made:i is AROUND;
+		;;
+		f64 tall: sh;
+		f64 wide: tall * shape;
+		f64 k: W / wide;
+		if H / tall > k
+			k is H / tall;
+		;;
+		if k > 1.0
+			# (nothing's made bigger than it is: as much of it as there's room for)
+			k is 1.0;
+		;;
+		int dw: (wide * k + 0.5) as int;
+		int dh: (tall * k + 0.5) as int;
+		if dw > W
+			dw is W;
+		;;
+		if dh > H
+			dh is H;
+		;;
+		if dw < 1
+			dw is 1;
+		;;
+		if dh < 1
+			dh is 1;
+		;;
+		# what of the picture that is, in its own pixels
+		f64 rw: dw / (wide * k) * sw;
+		f64 rh: dh / (tall * k) * sh;
+		if rw > sw
+			rw is sw;
+		;;
+		if rh > sh
+			rh is sh;
+		;;
+		f64 rx: (sw - rw) / 2.0;
+		f64 ry: (sh - rh) / 2.0;
+		int left: (W - dw) / 2;
+		int top: (H - dh) / 2;
+		# each pixel is the mean of those it covers, one covered in part counting for as much of it (in 256ths)
+		while int y: 0; y < dh; y++;
+			i64 y0: ((ry + rh * y / dh) * 256.0) as i64;
+			i64 y1: ((ry + rh * (y + 1) / dh) * 256.0) as i64;
+			if y1 <= y0
+				y1 is y0 + 1;
+			;;
+			while int i: 0; i < dw * 3; i++;
+				sums:i is 0;
+			;;
+			i64 weight: 0;
+			i64 at0: y0;
+			while at0 < y1
+				i64 row: at0 / 256;
+				i64 next_: (row + 1) * 256;
+				if next_ > y1
+					next_ is y1;
+				;;
+				if row >= sh
+					break;
+				;;
+				call Line: s + (row as int) * sw * 4 sw rx rw dw;
+				u64 much: (next_ - at0) as u64;
+				while int i: 0; i < dw * 3; i++;
+					sums:i++ row_sums:i as u64 * much;
+				;;
+				weight++ next_ - at0;
+				at0 is next_;
+			;;
+			if weight is 0
+				continue;
+			;;
+			u64 all: weight as u64 * 256;
+			while int x: 0; x < dw; x++;
+				u32 r: (sums:(x * 3) / all) as u32;
+				u32 g: (sums:(x * 3 + 1) / all) as u32;
+				u32 b: (sums:(x * 3 + 2) / all) as u32;
+				made:((top + y) * W + left + x) is 0xFF000000 | (r << 16) | (g << 8) | b;
+			;;
+		;;
+	[end]
+
+	# one of the picture's lines, dw wide, into row_sums: 0 to 255 in 256ths
+	[Line: ptr<u32> s: 0; int sw: 1; f64 rx: 0.0; f64 rw: 1.0; int dw: 1;]
+		u32 br: (BEHIND >> 16) & 255;
+		u32 bg: (BEHIND >> 8) & 255;
+		u32 bb: BEHIND & 255;
+		i64 from: (rx * 256.0) as i64;
+		f64 step: rw * 256.0 / dw;
+		while int x: 0; x < dw; x++;
+			i64 x1: from;
+			i64 x0: ((rx * 256.0) + step * x) as i64;
+			x1 is ((rx * 256.0) + step * (x + 1)) as i64;
+			if x1 <= x0
+				x1 is x0 + 1;
+			;;
+			u64 r: 0;
+			u64 g: 0;
+			u64 b: 0;
+			u64 weight: 0;
+			while x0 < x1
+				i64 i: x0 / 256;
+				i64 next_: (i + 1) * 256;
+				if next_ > x1
+					next_ is x1;
+				;;
+				if i >= sw
+					break;
+				;;
+				u32 c: s:(i as int);
+				u32 a: c >> 24;
+				u32 cr: (c >> 16) & 255;
+				u32 cg: (c >> 8) & 255;
+				u32 cb: c & 255;
+				if a < 255
+					cr is (cr * a + br * (255 - a)) / 255;
+					cg is (cg * a + bg * (255 - a)) / 255;
+					cb is (cb * a + bb * (255 - a)) / 255;
+				;;
+				u64 much: (next_ - x0) as u64;
+				r++ cr * much;
+				g++ cg * much;
+				b++ cb * much;
+				weight++ much;
+				x0 is next_;
+			;;
+			if weight is 0
+				weight is 1;
+			;;
+			row_sums:(x * 3) is (r * 256 / weight) as u32;
+			row_sums:(x * 3 + 1) is (g * 256 / weight) as u32;
+			row_sums:(x * 3 + 2) is (b * 256 / weight) as u32;
+		;;
+	[end]
+
+	# made's corners rounded off
+	[Round]
+		f64 r: 12.0;
+		while int y: 0; y < 12; y++;
+			while int x: 0; x < 12; x++;
+				f64 dx: r - x - 0.5;
+				f64 dy: r - y - 0.5;
+				f64 much: r + 0.5 - (Float.Sqrt: dx * dx + dy * dy);
+				if much >= 1.0
+					continue;
+				;;
+				if much < 0.0
+					much is 0.0;
+				;;
+				u32 a: (much * 255.0) as u32;
+				call Faded: y * W + x a;
+				call Faded: y * W + W - 1 - x a;
+				call Faded: (H - 1 - y) * W + x a;
+				call Faded: (H - 1 - y) * W + W - 1 - x a;
+			;;
+		;;
+	[end]
+
+	[Faded: int i: 0; u32 a: 0;]
+		made:i is (made:i & 0xFFFFFF) | (a << 24);
+	[end]
+}
