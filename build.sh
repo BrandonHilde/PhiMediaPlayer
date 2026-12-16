@@ -39,7 +39,8 @@ done
 rm -f src/*.philib
 
 echo "== building PHI Media"
-"$phi" build src/phimedia.phi --target linux64 -o build/phimedia
+# (--x86-64-v2: for CPUs since about 2011; an older one is told so. HEVC's quicker loops are quicker still with it)
+"$phi" build src/phimedia.phi --target linux64 --x86-64-v2 -o build/phimedia
 
 if [ "${1:-}" = "run" ]; then
 	shift

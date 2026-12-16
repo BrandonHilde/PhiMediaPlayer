@@ -13,6 +13,7 @@
 
 use vendor.sdl3;
 use medialib;
+use medialib.hevcvec;
 use memory.mem;
 use user.threads;
 use player.gpu;
@@ -40,6 +41,7 @@ phi.Play:Library
 	i64 duration_us: 0;
 	int width: 0;
 	int height: 0;
+	int turns: 0;                       # quarters clockwise it's shown after
 
 	# sound
 	ptr<SDL_AudioStream> stream: 0;
@@ -147,6 +149,12 @@ phi.Play:Library
 				call Pool.Start: 14;
 				video.av1.run_jobs is addr Pool.Av1;
 			;;
+			if video is not 0 and video.hevc is not 0
+				call Pool.Start: 14;
+				call MdHevcVec.Use;
+				video.hevc.run_jobs is addr Pool.Hevc;
+				video.hevc.idle is addr Pool.Rest;
+			;;
 			if video is 0
 				video_error is MdMedia.error;
 				has_video is false;
@@ -163,6 +171,12 @@ phi.Play:Library
 		;;
 		width is m.width;
 		height is m.height;
+		turns is m.turns;
+		if turns % 2 is 1
+			# (said as it's seen)
+			width is m.height;
+			height is m.width;
+		;;
 		duration_us is m.duration_us;
 		if duration_us <= 0
 			duration_us is (LastTime);
@@ -450,6 +464,9 @@ phi.Play:Library
 			;;
 			is MdMedia.CODEC_VP9
 				return 'VP9';
+			;;
+			is MdMedia.CODEC_HEVC
+				return 'HEVC';
 			;;
 			is MdMedia.CODEC_AV1
 				return 'AV1';
@@ -865,6 +882,10 @@ phi.Play:Library
 			matrix is video.av1.matrix_coefficients;
 			full is (video.av1.color_range is 1);
 		;;
+		elif video.codec is MdMedia.CODEC_HEVC
+			matrix is video.hevc.own.matrix;
+			full is video.hevc.own.full_range;
+		;;
 		elif video.codec is MdMedia.CODEC_H264
 			matrix is video.h264.sps.matrix;
 			full is video.h264.sps.full_range;
@@ -926,6 +947,9 @@ phi.Play:Library
 		int transfer: 0;
 		if video.codec is MdMedia.CODEC_AV1
 			transfer is video.av1.transfer_characteristics;
+		;;
+		elif video.codec is MdMedia.CODEC_HEVC
+			transfer is video.hevc.own.transfer;
 		;;
 		f64 pq: 0.0;
 		f64 hlg: 0.0;

@@ -49,22 +49,22 @@ Whatever `medialib` reads:
 
 | Container | Video | Sound |
 |---|---|---|
-| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), AV1 (Main profile, 8- and 10-bit), MPEG-2, MPEG-1 | AAC, MP3, Opus, ALAC, FLAC, AC-3, E-AC-3, PCM |
-| Matroska (MKV, WebM) | H.264, AV1, VP8, MPEG-2, MPEG-1 | Vorbis, Opus, AAC, MP3, MP2, FLAC, ALAC, AC-3, E-AC-3, PCM |
-| MPEG transport stream (TS, M2TS) and program stream (MPG, VOB) | MPEG-2, MPEG-1, H.264 | MP2, AC-3, E-AC-3, AAC |
-| AVI | H.264, MPEG-2, MPEG-1, VP8 | MP3, MP2, AC-3, AAC, PCM |
+| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), HEVC (H.265: Main, Main 10 and more, HDR too), AV1 (Main profile, 8- and 10-bit), MPEG-2, MPEG-1 | AAC, MP3, Opus, ALAC, FLAC, AC-3, E-AC-3, PCM |
+| Matroska (MKV, WebM) | H.264, HEVC, AV1, VP8, MPEG-2, MPEG-1 | Vorbis, Opus, AAC, MP3, MP2, FLAC, ALAC, AC-3, E-AC-3, PCM |
+| MPEG transport stream (TS, M2TS) and program stream (MPG, VOB) | MPEG-2, MPEG-1, H.264, HEVC | MP2, AC-3, E-AC-3, AAC |
+| AVI | H.264, HEVC, MPEG-2, MPEG-1, VP8 | MP3, MP2, AC-3, AAC, PCM |
 | Ogg | | Vorbis, Opus, FLAC |
-| One stream by itself | H.264, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
+| One stream by itself | H.264, HEVC, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
-And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF, TIFF (a
+And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF, HEIC (phones' photographs), TIFF (a
 scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM), and SVG drawings (SVGZ too). A print's CMYK JPEG is shown in RGB. A photograph with an orientation is shown the right way up.
 
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
-Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, HEVC, DTS, 10-bit, 4:2:2 and interlaced
-H.264. Of pictures: HEIC, JPEG XL, and AVIFs that move (their still picture shows). Color profiles
+Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, DTS, 10-bit, 4:2:2 and interlaced
+H.264. Of pictures: JPEG XL, and AVIFs and HEICs that move (their still picture shows). Color profiles
 and HDR's curves aren't applied to pictures.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
@@ -136,10 +136,13 @@ src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vector
 src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shaders.py
 ```
 
-- **A pool of threads for AV1** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
+- **A pool of threads for AV1 and HEVC** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
   tiles, loop filter and motion field across them through its `run_jobs` hook (a library starts no
   threads of its own). A 4K AV1 frame takes about 28 ms this way on a Core Ultra 9 185H, where
   23.976 frames a second needs 41.7.
+  HEVC's reads one picture's bits on one thread while up to seven others make the picture before it, with the busiest
+  loops eight samples at a time (PHI's `vec`): about 23 ms a picture at 4K and 25 Mbit/s, so 4K at 30 pictures a
+  second plays in real time, and at 60 it won't keep up. A phone's 12-megapixel HEIC opens in about 0.3 s.
 - **Colour on the GPU.** A picture goes to the GPU as its three planes (Y, U and V textures, one byte a
   sample, or two for 10-bit AV1: R16) and a second pipeline's fragment shader makes it RGB with BT.709, BT.601 or BT.2020's matrix,
   in video or full range, as the stream says (`Play.SetColours`). A 4K picture is 12 MB this way, not 33.

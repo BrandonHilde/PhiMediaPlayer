@@ -11,6 +11,7 @@ use 'libc.so.6' as ThumbC;
 use vendor.sdl3;
 use imagelib;
 use medialib;
+use medialib.hevcvec;
 use memory.mem;
 use svglib;
 use player.fonts;
@@ -60,6 +61,7 @@ phi.Thumbs:Library
 		call MediaLib.Start;
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
+		call MdHevcVec.Use;
 		Img.svg is addr Svg.ForImg;
 		Svg.font is addr Fonts.For;
 		Svg.least is 240;
@@ -211,7 +213,29 @@ phi.Thumbs:Library
 		if video.aspect_w > 0 and video.aspect_h > 0
 			shape is (video.aspect_w as f64) / (video.aspect_h as f64);
 		;;
-		call Shrink: pixels video.w video.h shape;
+		int pw: video.w;
+		int ph: video.h;
+		while int i: 0; i < m.turns; i++;
+			# (a quarter clockwise)
+			ptr<u32> o: new u32[pw * ph];
+			if o is 0
+				break;
+			;;
+			unsafe
+				while int y: 0; y < ph; y++;
+					while int x: 0; x < pw; x++;
+						o:(x * ph + ph - 1 - y) is pixels:(y * pw + x);
+					;;
+				;;
+			;;
+			free pixels;
+			pixels is o;
+			int t: pw;
+			pw is ph;
+			ph is t;
+			shape is 1.0 / shape;
+		;;
+		call Shrink: pixels pw ph shape;
 		free pixels;
 	[end: true]
 

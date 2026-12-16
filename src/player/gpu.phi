@@ -970,6 +970,11 @@ phi.Gpu:Library
 	[QuadTurned: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; int turns: 0;]
 		int first: vcount;
 		call Put: t x0 y0 x1 y1 0.0 0.0 1.0 1.0 0xFFFFFFFF 0xFFFFFFFF;
+		call Turn: first turns;
+	[end]
+
+	# the quad whose vertices start at first (if it was put) showing its texture turned
+	[Turn: int first: 0; int turns: 0;]
 		if vcount is first or turns is 0 return;
 		# (which corner of the texture each of its vertices' corners shows: clockwise from the top left)
 		int corner: 0 1 2 0 2 3;
@@ -983,9 +988,12 @@ phi.Gpu:Library
 		;;
 	[end]
 
-	# A video picture's planes (yuv), drawn from (x0, y0) to (x1, y1) through yuv_matrix.
-	[QuadYuv: ptr<GpuYuv> yuv: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0;]
+	# A video picture's planes (yuv), drawn from (x0, y0) to (x1, y1) through yuv_matrix, turned so many quarters
+	# clockwise.
+	[QuadYuv: ptr<GpuYuv> yuv: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; int turns: 0;]
+		int first: vcount;
 		call Put: yuv.y x0 y0 x1 y1 0.0 0.0 1.0 1.0 0xFFFFFFFF 0xFFFFFFFF yuv.set 1;
+		call Turn: first turns;
 	[end]
 
 	# Three planes for video: Y w by h, U and V cw by ch, and the set that draws them together.

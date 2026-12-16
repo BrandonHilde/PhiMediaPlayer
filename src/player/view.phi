@@ -20,6 +20,7 @@ use vendor.sdl3;
 use vendor.vulkan;
 use imagelib;
 use medialib;
+use medialib.hevcvec;
 use memory.mem;
 use user.threads;
 use player.gpu;
@@ -96,6 +97,9 @@ phi.View:Library
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
 		MdAvif.run_jobs is addr Pool.Av1;
+		MdAvif.hevc_jobs is addr Pool.Hevc;
+		MdAvif.hevc_idle is addr Pool.Rest;
+		call MdHevcVec.Use;
 		# (an SVG is drawn about as big as the display, so it's sharp in a window that fills it)
 		Img.svg is addr Svg.ForImg;
 		Svg.font is addr Fonts.For;
@@ -155,7 +159,7 @@ phi.View:Library
 			;;
 			end_++ c as chr;
 		;;
-		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam' 'tif' 'tiff' 'avif' 'avifs' 'svg' 'svgz';
+		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam' 'tif' 'tiff' 'avif' 'avifs' 'heic' 'heif' 'hif' 'svg' 'svgz';
 		while int i: 0; i < known.len; i++;
 			if end_ is known:i return true;
 		;;
@@ -206,7 +210,8 @@ phi.View:Library
 			return;
 		;;
 		ahead_n is got as u32;
-		if (Img.Format: ahead_bytes ahead_n) is Img.AVIF
+		int kind: (Img.Format: ahead_bytes ahead_n);
+		if kind is Img.AVIF or kind is Img.HEIC
 			call Pool.Start: 14;
 		;;
 		ahead_a is (Img.OpenAnimation: ahead_bytes ahead_n);
@@ -357,6 +362,9 @@ phi.View:Library
 			;;
 			is Img.AVIF
 				about is 'AVIF';
+			;;
+			is Img.HEIC
+				about is 'HEIC';
 			;;
 			is Img.SVG
 				about is 'SVG';
