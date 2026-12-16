@@ -59,7 +59,12 @@ phi.Ui:Library
 	const int BIG_PAUSE: 14;
 	const int BIG_NOTE: 15;
 	const int BIG_FILM: 16;
-	const int ICONS: 17;
+	const int PREVIOUS: 17;
+	const int NEXT: 18;
+	const int ZOOM_IN: 19;
+	const int ZOOM_OUT: 20;
+	const int TURN: 21;
+	const int ICONS: 22;
 
 	f64 scale: 1.0;
 	ptr<GpuTexture> atlas: 0;
@@ -80,9 +85,9 @@ phi.Ui:Library
 	# icons: the small ones drawn at icon_px, the big ones at big_px
 	int icon_px: 24;
 	int big_px: 96;
-	int icon_x[17];
-	int icon_y[17];
-	int icon_size[17];
+	int icon_x[22];
+	int icon_y[22];
+	int icon_size[22];
 
 	# fonts
 	bln have_font: false;
@@ -191,6 +196,11 @@ phi.Ui:Library
 		call Icon24: LOOP 'M17 1.5 l4 4 l-4 4 Z M7 22.5 l-4 -4 l4 -4 Z' 'M4 11 v-2 a3.5 3.5 0 0 1 3.5 -3.5 h10.5 M20 13 v2 a3.5 3.5 0 0 1 -3.5 3.5 h-10.5' 2.0;
 		call Icon24: NOTE 'M9 17.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z M21 15.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z' 'M8.1 17.5 V5.2 l12 -2.2 v12.5' 1.8;
 		call Icon24: FILM 'M4 4 h16 a1 1 0 0 1 1 1 v14 a1 1 0 0 1 -1 1 h-16 a1 1 0 0 1 -1 -1 v-14 a1 1 0 0 1 1 -1 Z M10 8.5 v7 l5.5 -3.5 Z' '' 0.0;
+		call Icon24: PREVIOUS '' 'M15 5 l-7 7 l7 7' 2.4;
+		call Icon24: NEXT '' 'M9 5 l7 7 l-7 7' 2.4;
+		call Icon24: ZOOM_IN '' 'M17 10.5 a6.5 6.5 0 1 1 -13 0 a6.5 6.5 0 1 1 13 0 M15.3 15.3 L20.5 20.5 M10.5 7.7 v5.6 M7.7 10.5 h5.6' 2.0;
+		call Icon24: ZOOM_OUT '' 'M17 10.5 a6.5 6.5 0 1 1 -13 0 a6.5 6.5 0 1 1 13 0 M15.3 15.3 L20.5 20.5 M7.7 10.5 h5.6' 2.0;
+		call Icon24: TURN 'M14 1.5 l5 4 l-5 4 Z' 'M19 13 a7 7 0 1 1 -7 -7.5 h3' 2.0;
 		call Icon24: BIG_PLAY 'M7 4.5 L19.5 12 L7 19.5 Z' '' 0.0 big_px;
 		call Icon24: BIG_PAUSE 'M6 4.5 h4 v15 h-4 Z M14 4.5 h4 v15 h-4 Z' '' 0.0 big_px;
 		call Icon24: BIG_NOTE 'M9 17.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z M21 15.5 a3 3 0 1 1 -6 0 a3 3 0 1 1 6 0 Z' 'M8.1 17.5 V5.2 l12 -2.2 v12.5' 1.8 big_px;

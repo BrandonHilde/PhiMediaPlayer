@@ -1,0 +1,724 @@
+# PHI Media's pictures: an image file opened with imagelib and shown, with the rest of its folder a key
+# away. It can be zoomed, dragged about and turned, and an animation plays.
+#
+#   if (View.Is: path) ...             # it's a picture, by its name or its first bytes
+#   if (View.Open: path) ...           # false: View.error says why (and the folder's others are still there)
+#   if (View.Update: now_ms) ...       # each frame: an animation's next picture is ready
+#   call View.Draw: w h;
+#   call View.Step: 1; call View.Zoom: 1.25 x y; call View.Turn; call View.Close;
+#
+# A photograph has many times a window's pixels, and drawn small straight from them it would sparkle. So
+# it's kept at half its size too, and half that, as they're needed, and drawn from the one nearest above the
+# size it's shown at.
+
+use vendor.sdl3;
+use vendor.vulkan;
+use imagelib;
+use memory.mem;
+use player.gpu;
+
+phi.View:Library
+{
+	const int LEVELS: 12;
+	const int MOST_FILES: 20000;
+	const int CHECK: 256;               # the pattern behind a see-through picture, a square this big
+
+	bln loaded: false;                  # a picture's open (or the one that should be can't be read)
+	str path: '';
+	str name: '';
+	str about: '';
+	str error: '';
+	ptr<u8> bytes: 0;
+	u32 bytes_n: 0;
+	ptr<ImgAnimation> a: 0;
+	int w: 0;
+	int h: 0;
+	bln see_through: false;
+	bln moving: false;                  # it has more pictures than one
+	bln playing: false;
+	u64 due_ms: 0;                      # when the next one's to be shown
+	u64 took_ms: 0;                     # how long the file took to read and decode
+	int plays: 0;                       # how many times it's been through
+
+	# the picture at each size: level 0 is the file's own, and each the half of the one before
+	ptr<u32> level_pixels[12];
+	int level_w[12];
+	int level_h[12];
+	int in_texture: -1;                 # the one the texture has
+	ptr<GpuTexture> texture: 0;
+	ptr<GpuTexture> check: 0;
+
+	# how it's shown
+	f64 zoom: 0.0;                      # screen pixels to one of the picture's; 0: as fits
+	f64 pan_x: 0.0;                     # its middle from the window's
+	f64 pan_y: 0.0;
+	int turns: 0;                       # quarters, clockwise
+
+	# the pictures in its folder, in order
+	str folder: '';
+	ptr<u8> names: 0;                   # one after another, each ended by a 0
+	int names_used: 0;
+	int names_room: 0;
+	int starts[20000];
+	int files: 0;
+	int here: -1;
+
+	[Start]
+		call ImageLib.Start;
+		# (48 megapixel phones, and then some; DEFAULT_MAX_PIXELS is for web pages)
+		Img.max_pixels is 250 * 1000 * 1000;
+		texture is (Gpu.NewTexture: 16 16 Vk.FORMAT_B8G8R8A8_UNORM);
+		check is (Gpu.NewTexture: CHECK CHECK Vk.FORMAT_B8G8R8A8_UNORM);
+		while int i: 0; i < CHECK * CHECK; i++;
+			u32 c: 0xFF6A6B74;
+			if (((i % CHECK) / 16 + i / CHECK / 16) & 1) is 1
+				c is 0xFF5A5B63;
+			;;
+			check.pixels:i is c;
+		;;
+		call Gpu.Changed: check;
+	[end]
+
+	# ---------------------------------------------------------------- which files are pictures
+
+	# by its name's ending
+	[Named: ptr<u8> file: 0; : bln]
+		int dot: -1;
+		int n: 0;
+		while file:n is not 0
+			if file:n is '.'
+				dot is n;
+			;;
+			elif file:n is '/'
+				dot is -1;
+			;;
+			n++;
+		;;
+		if dot < 0 or n - dot > 5 return false;
+		str end_: '';
+		while int i: dot + 1; i < n; i++;
+			u8 c: file:i;
+			if c >= 'A' and c <= 'Z'
+				c is (c + 32) as u8;
+			;;
+			end_++ c as chr;
+		;;
+		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam';
+		while int i: 0; i < known.len; i++;
+			if end_ is known:i return true;
+		;;
+	[end: false]
+
+	# by its name, or by how it starts (but for the kinds that have no mark of their own)
+	[Is: ptr<u8> file: 0; : bln]
+		if (Named: file) return true;
+		u8 head[64];
+		int got: (OS.ReadFile: file addr head 64);
+		if got < 16 return false;
+		int kind: (Img.Format: addr head got as u32);
+	[end: kind is not Img.UNKNOWN and kind is not Img.TGA and kind is not Img.ICO]
+
+	# ---------------------------------------------------------------- opening and closing
+
+	[Open: ptr<u8> file: 0; : bln]
+		str which: '';
+		which is file;
+		call Drop;
+		path is which;
+		call List;
+		loaded is true;
+	[end: (Read)]
+
+	# the picture at path: what's shown starts afresh
+	[Read: : bln]
+		call Drop;
+		error is '';
+		about is '';
+		name is path;
+		int i: 0;
+		while path:i is not 0
+			if path:i is '/'
+				name is (addr path) as ptr<u8> + i + 1;
+			;;
+			i++;
+		;;
+		u64 began: (SDL.GetTicks);
+		i64 size: (OS.FileSize: path);
+		if size <= 0 or size > 2000000000
+			error is 'Can't read ' name;
+			return false;
+		;;
+		bytes is new u8[size as int];
+		if bytes is 0
+			error is 'Not enough memory for ' name;
+			return false;
+		;;
+		int got: (OS.ReadFile: path bytes size as int);
+		if got <= 0
+			error is 'Can't read ' name;
+			return false;
+		;;
+		bytes_n is got as u32;
+		a is (Img.OpenAnimation: bytes bytes_n);
+		if a is 0
+			error is name ': ' Img.error;
+			return false;
+		;;
+		w is a.w;
+		h is a.h;
+		moving is a.gif is not 0 or a.frames is not 0;
+		playing is moving;
+		plays is 0;
+		due_ms is (SDL.GetTicks) + (Delay);
+		took_ms is (SDL.GetTicks) - began;
+		level_pixels:0 is a.frame.pixels;
+		level_w:0 is w;
+		level_h:0 is h;
+		see_through is (Clear);
+		when (Img.Format: bytes got as u32)
+			is Img.JPEG
+				about is 'JPEG';
+			;;
+			is Img.PNG
+				about is 'PNG';
+			;;
+			is Img.GIF
+				about is 'GIF';
+			;;
+			is Img.WEBP
+				about is 'WebP';
+			;;
+			is Img.BMP
+				about is 'BMP';
+			;;
+			is Img.ICO
+				about is 'Icon';
+			;;
+			is Img.TGA
+				about is 'TGA';
+			;;
+			is Img.QOI
+				about is 'QOI';
+			;;
+			else
+				about is 'PNM';
+			;;
+		;;
+		about++ '  ·  ' w '×' h;
+		if moving
+			about++ '  ·  moving';
+		;;
+		if files > 1 and here >= 0
+			about++ '  ·  ' here + 1 ' of ' files;
+		;;
+	[end: true]
+
+	# the picture given back, but not the folder's list
+	[Drop]
+		while int i: 1; i < LEVELS; i++;
+			ptr<u32> p: level_pixels:i;
+			if p is not 0
+				free p;
+			;;
+			level_pixels:i is 0;
+		;;
+		level_pixels:0 is 0;
+		if a is not 0
+			call Img.CloseAnimation: a;
+			a is 0;
+		;;
+		if bytes is not 0
+			free bytes;
+			bytes is 0;
+		;;
+		in_texture is -1;
+		moving is false;
+		playing is false;
+		zoom is 0.0;
+		pan_x is 0.0;
+		pan_y is 0.0;
+		turns is 0;
+	[end]
+
+	[Close]
+		call Drop;
+		loaded is false;
+		error is '';
+		files is 0;
+		here is -1;
+	[end]
+
+	# whether anything shows through it
+	[Clear: : bln]
+		ptr<u32> p: level_pixels:0;
+		int n: w * h;
+		unsafe
+			while int i: 0; i < n; i++;
+				if p:i < 0xFF000000 return true;
+			;;
+		;;
+	[end: false]
+
+	# ---------------------------------------------------------------- the folder
+
+	# the pictures in path's folder, in order, and which of them it is
+	[List]
+		files is 0;
+		names_used is 0;
+		here is -1;
+		int cut: -1;
+		int i: 0;
+		while path:i is not 0
+			if path:i is '/'
+				cut is i;
+			;;
+			i++;
+		;;
+		folder is '';
+		while int k: 0; k <= cut; k++;
+			folder++ path:k as chr;
+		;;
+		if cut < 0
+			folder is './';
+		;;
+		bln ok: (SDL.EnumerateDirectory: folder addr foreign Found 0);
+		# (a Shell sort: a folder of thousands is no trouble)
+		int gap: files / 2;
+		while gap > 0
+			while int j: gap; j < files; j++;
+				int x: starts:j;
+				int k: j;
+				while k >= gap
+					if not (Before: names + x names + starts:(k - gap))
+						break;
+					;;
+					starts:k is starts:(k - gap);
+					k-- gap;
+				;;
+				starts:k is x;
+			;;
+			gap is gap / 2;
+		;;
+		ptr<u8> base: (addr path) as ptr<u8> + cut + 1;
+		while int j: 0; j < files; j++;
+			if (Same: names + starts:j base)
+				here is j;
+				break;
+			;;
+		;;
+	[end]
+
+	# SDL calls this for each file in a folder; 0 says to go on
+	[Found: ptr<u8> data: 0; ptr<u8> from: 0; ptr<u8> file: 0; : int]
+		if files >= MOST_FILES or file:0 is '.' or not (Named: file) return 0;
+		int n: 0;
+		while file:n is not 0
+			n++;
+		;;
+		if names_used + n + 1 > names_room
+			int room: (names_used + n + 1) * 2 + 4096;
+			ptr<u8> grown: new u8[room];
+			if grown is 0 return 0;
+			if names is not 0
+				call Mem.Copy: grown names names_used;
+				free names;
+			;;
+			names is grown;
+			names_room is room;
+		;;
+		starts:files is names_used;
+		call Mem.Copy: names + names_used file n + 1;
+		names_used++ n + 1;
+		files++;
+	[end: 0]
+
+	[Same: ptr<u8> x: 0; ptr<u8> y: 0; : bln]
+		int i: 0;
+		while x:i is y:i
+			if x:i is 0 return true;
+			i++;
+		;;
+	[end: false]
+
+	# the order people put names in: capitals as small letters, and numbers by how big they are, so
+	# photo 9 comes before photo 10
+	[Before: ptr<u8> x: 0; ptr<u8> y: 0; : bln]
+		int i: 0;
+		int j: 0;
+		while x:i is not 0 and y:j is not 0
+			if x:i >= '0' and x:i <= '9' and y:j >= '0' and y:j <= '9'
+				u64 p: 0;
+				u64 q: 0;
+				while x:i >= '0' and x:i <= '9'
+					p is p * 10 + (x:i - '0') as u64;
+					i++;
+				;;
+				while y:j >= '0' and y:j <= '9'
+					q is q * 10 + (y:j - '0') as u64;
+					j++;
+				;;
+				if p is not q return p < q;
+				continue;
+			;;
+			int c: (Small: x:i);
+			int d: (Small: y:j);
+			if c is not d return c < d;
+			i++;
+			j++;
+		;;
+	[end: x:i is 0 and y:j is not 0]
+
+	[Small: u8 c: 0; : int]
+		if c >= 'A' and c <= 'Z' return c + 32;
+	[end: c]
+
+	# to the next picture in the folder, or (by -1) the one before, round and round; false if there's no other
+	[Step: int by: 1; : bln]
+		if files < 1 or (files is 1 and here is 0) return false;
+		here is here + by;
+		if here < 0
+			here is files - 1;
+		;;
+		if here >= files
+			here is 0;
+		;;
+		return (Go);
+	[end: true]
+
+	# to the first picture, or the last
+	[Far: bln last: false; : bln]
+		if files < 1 return false;
+		here is 0;
+		if last
+			here is files - 1;
+		;;
+	[end: (Go)]
+
+	[Go: : bln]
+		path is folder;
+		path++ names + starts:here;
+		bln good: (Read);
+	[end: true]
+
+	# ---------------------------------------------------------------- animation
+
+	# how long the picture's shown, in milliseconds (10 or less is 100, as browsers have it)
+	[Delay: : u64]
+		if a.delay <= 10 return 100;
+	[end: a.delay]
+
+	# the next picture of an animation, if it's time for it: true, to be drawn
+	[Update: u64 now: 0; : bln]
+		if not playing or a is 0 or now < due_ms return false;
+		if not (Img.NextFrame: a)
+			if a.index is 0
+				# (it was only one)
+				moving is false;
+				playing is false;
+				return false;
+			;;
+			plays++;
+			if a.loops < 0 or (a.loops > 0 and plays > a.loops)
+				playing is false;
+				return false;
+			;;
+			if not (Again) return false;
+		;;
+		call Fresh;
+		due_ms is due_ms + (Delay);
+		if due_ms < now
+			due_ms is now + (Delay);
+		;;
+	[end: true]
+
+	# an animation from its start
+	[Again: : bln]
+		call Img.CloseAnimation: a;
+		level_pixels:0 is 0;
+		a is (Img.OpenAnimation: bytes bytes_n);
+		if a is 0
+			error is name ': ' Img.error;
+			playing is false;
+			return false;
+		;;
+		call Fresh;
+	[end: true]
+
+	# a is at another picture: what was made from the last one's no good
+	[Fresh]
+		level_pixels:0 is a.frame.pixels;
+		while int i: 1; i < LEVELS; i++;
+			ptr<u32> p: level_pixels:i;
+			if p is not 0
+				free p;
+			;;
+			level_pixels:i is 0;
+		;;
+		in_texture is -1;
+	[end]
+
+	# an animation stopped, or going again (from the start, if it's over)
+	[Toggle]
+		if not moving return;
+		if playing
+			playing is false;
+			return;
+		;;
+		if plays > 0
+			plays is 0;
+			if not (Again) return;
+		;;
+		playing is true;
+		due_ms is (SDL.GetTicks) + (Delay);
+	[end]
+
+	# ---------------------------------------------------------------- how it's shown
+
+	# its size as it's turned
+	[Across: : int]
+		if (turns & 1) is 1 return h;
+	[end: w]
+
+	[Down: : int]
+		if (turns & 1) is 1 return w;
+	[end: h]
+
+	# the zoom that fits it in the window: never more than its own size
+	[Fit: int ww: 0; int wh: 0; : f64]
+		f64 f: 1.0;
+		if a is 0 or ww <= 0 or wh <= 0 return f;
+		f64 x: (ww as f64) / ((Across) as f64);
+		f64 y: (wh as f64) / ((Down) as f64);
+		if x < f
+			f is x;
+		;;
+		if y < f
+			f is y;
+		;;
+	[end: f]
+
+	[Scale: int ww: 0; int wh: 0; : f64]
+		if zoom > 0.0 return zoom;
+	[end: (Fit: ww wh)]
+
+	# by so much more, what's at (x, y) staying there
+	[Zoom: f64 by: 1.0; f64 x: 0.0; f64 y: 0.0; int ww: 0; int wh: 0;]
+		if a is 0 return;
+		f64 was: (Scale: ww wh);
+		f64 fit: (Fit: ww wh);
+		f64 now: was * by;
+		# (stopping at its own size on the way past)
+		if (was < 0.999 and now > 1.0) or (was > 1.001 and now < 1.0)
+			now is 1.0;
+		;;
+		if now > 32.0
+			now is 32.0;
+		;;
+		if now <= fit
+			call FitIt;
+			return;
+		;;
+		f64 px: x - ww / 2.0;
+		f64 py: y - wh / 2.0;
+		pan_x is px - (px - pan_x) * now / was;
+		pan_y is py - (py - pan_y) * now / was;
+		zoom is now;
+		call Keep: ww wh;
+	[end]
+
+	# at its own size, or if it is, as fits
+	[Actual: f64 x: 0.0; f64 y: 0.0; int ww: 0; int wh: 0;]
+		if a is 0 return;
+		f64 was: (Scale: ww wh);
+		if was > 0.999 and was < 1.001
+			zoom is 0.0;
+			pan_x is 0.0;
+			pan_y is 0.0;
+			return;
+		;;
+		call Zoom: 1.0 / was x y ww wh;
+		zoom is 1.0;
+	[end]
+
+	[FitIt]
+		zoom is 0.0;
+		pan_x is 0.0;
+		pan_y is 0.0;
+	[end]
+
+	[Drag: f64 dx: 0.0; f64 dy: 0.0; int ww: 0; int wh: 0;]
+		pan_x is pan_x + dx;
+		pan_y is pan_y + dy;
+		call Keep: ww wh;
+	[end]
+
+	# no further than its edges: in the middle the way it all fits
+	[Keep: int ww: 0; int wh: 0;]
+		f64 k: (Scale: ww wh);
+		f64 x: ((Across) * k - ww) / 2.0;
+		f64 y: ((Down) * k - wh) / 2.0;
+		if x < 0.0
+			x is 0.0;
+		;;
+		if y < 0.0
+			y is 0.0;
+		;;
+		if pan_x > x
+			pan_x is x;
+		;;
+		if pan_x < 0.0 - x
+			pan_x is 0.0 - x;
+		;;
+		if pan_y > y
+			pan_y is y;
+		;;
+		if pan_y < 0.0 - y
+			pan_y is 0.0 - y;
+		;;
+	[end]
+
+	# whether there's more of it than the window shows
+	[Bigger: int ww: 0; int wh: 0; : bln]
+		f64 k: (Scale: ww wh);
+	[end: a is not 0 and ((Across) * k > ww + 1.0 or (Down) * k > wh + 1.0)]
+
+	[Turn]
+		turns is (turns + 1) & 3;
+		call FitIt;
+	[end]
+
+	# ---------------------------------------------------------------- drawing
+
+	[Draw: int ww: 0; int wh: 0;]
+		if a is 0 return;
+		call Keep: ww wh;               # (the window may have changed)
+		f64 k: (Scale: ww wh);
+		call Choose: k;
+		f64 dw: (Across) * k;
+		f64 dh: (Down) * k;
+		# (on whole pixels, so at its own size each of its pixels is one of the screen's)
+		f64 x0: (Float.Round: (ww - dw) / 2.0 + pan_x);
+		f64 y0: (Float.Round: (wh - dh) / 2.0 + pan_y);
+		f64 x1: x0 + (Float.Round: dw);
+		f64 y1: y0 + (Float.Round: dh);
+		if see_through
+			call Checks: x0 y0 x1 y1 ww wh;
+		;;
+		call Gpu.QuadTurned: texture x0 y0 x1 y1 turns;
+	[end]
+
+	# the picture's level nearest above the size it's drawn at, in the texture
+	[Choose: f64 k: 1.0;]
+		int want: 0;
+		f64 f: k * 2.0;
+		while want + 1 < LEVELS and level_w:want > 1 and level_h:want > 1
+			int side: level_w:want;
+			if level_h:want > side
+				side is level_h:want;
+			;;
+			if f > 1.0 and side <= Gpu.max_side
+				break;
+			;;
+			if level_pixels:(want + 1) is 0
+				if not (Halve: want)
+					break;
+				;;
+			;;
+			want++;
+			f is f * 2.0;
+		;;
+		if want is in_texture return;
+		call Gpu.Resize: texture level_w:want level_h:want;
+		call Mem.Copy: texture.pixels as ptr<u8> level_pixels:want as ptr<u8> (level_w:want * level_h:want * 4) as u32;
+		call Gpu.Changed: texture;
+		in_texture is want;
+	[end]
+
+	# the next level: each pixel four of this one's, mixed by how much of each shows
+	[Halve: int from: 0; : bln]
+		int sw: level_w:from;
+		int sh: level_h:from;
+		int dw: (sw + 1) / 2;
+		int dh: (sh + 1) / 2;
+		ptr<u32> d: new u32[dw * dh];
+		if d is 0 return false;
+		ptr<u32> s: level_pixels:from;
+		unsafe
+			while int y: 0; y < dh; y++;
+				ptr<u32> p: s + (y * 2 * sw) * 4;
+				ptr<u32> q: p;
+				if y * 2 + 1 < sh
+					q is p + sw * 4;
+				;;
+				ptr<u32> o: d + y * dw * 4;
+				while int x: 0; x < dw; x++;
+					int i: x * 2;
+					int j: i;
+					if i + 1 < sw
+						j is i + 1;
+					;;
+					u32 c0: p:i;
+					u32 c1: p:j;
+					u32 c2: q:i;
+					u32 c3: q:j;
+					if (c0 & c1 & c2 & c3) >= 0xFF000000
+						# (red and blue together, then green)
+						u32 rb: (((c0 & 0xFF00FF) + (c1 & 0xFF00FF) + (c2 & 0xFF00FF) + (c3 & 0xFF00FF) + 0x20002) >> 2) & 0xFF00FF;
+						u32 g: (((c0 & 0xFF00) + (c1 & 0xFF00) + (c2 & 0xFF00) + (c3 & 0xFF00) + 0x200) >> 2) & 0xFF00;
+						o:x is 0xFF000000 | rb | g;
+						continue;
+					;;
+					u32 a0: c0 >> 24;
+					u32 a1: c1 >> 24;
+					u32 a2: c2 >> 24;
+					u32 a3: c3 >> 24;
+					u32 all: a0 + a1 + a2 + a3;
+					if all is 0
+						o:x is 0;
+						continue;
+					;;
+					u32 r: (((c0 >> 16) & 255) * a0 + ((c1 >> 16) & 255) * a1 + ((c2 >> 16) & 255) * a2 + ((c3 >> 16) & 255) * a3 + all / 2) / all;
+					u32 g: (((c0 >> 8) & 255) * a0 + ((c1 >> 8) & 255) * a1 + ((c2 >> 8) & 255) * a2 + ((c3 >> 8) & 255) * a3 + all / 2) / all;
+					u32 b: ((c0 & 255) * a0 + (c1 & 255) * a1 + (c2 & 255) * a2 + (c3 & 255) * a3 + all / 2) / all;
+					o:x is (((all + 2) / 4) << 24) | (r << 16) | (g << 8) | b;
+				;;
+			;;
+		;;
+		level_pixels:(from + 1) is d;
+		level_w:(from + 1) is dw;
+		level_h:(from + 1) is dh;
+	[end: true]
+
+	# squares of two greys where it's seen through, as far as the window goes
+	[Checks: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; int ww: 0; int wh: 0;]
+		if x0 < 0.0
+			x0 is 0.0;
+		;;
+		if y0 < 0.0
+			y0 is 0.0;
+		;;
+		if x1 > ww
+			x1 is ww;
+		;;
+		if y1 > wh
+			y1 is wh;
+		;;
+		f64 y: y0;
+		while y < y1
+			f64 dh: y1 - y;
+			if dh > CHECK
+				dh is CHECK;
+			;;
+			f64 x: x0;
+			while x < x1
+				f64 dw: x1 - x;
+				if dw > CHECK
+					dw is CHECK;
+				;;
+				call Gpu.Quad: check x y x + dw y + dh 0.0 0.0 dw / CHECK dh / CHECK;
+				x is x + CHECK;
+			;;
+			y is y + CHECK;
+		;;
+	[end]
+}

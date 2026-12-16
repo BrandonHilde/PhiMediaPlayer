@@ -73,6 +73,7 @@ phi.Gpu:Library
 	ptr<VkQueue_T> queue: 0;
 	VkPhysicalDeviceMemoryProperties memory_kinds;
 	str card_name: [256];
+	int max_side: 4096;             # a texture's most pixels across or down
 
 	# the swapchain
 	u64 swapchain: 0;
@@ -193,6 +194,7 @@ phi.Gpu:Library
 					VkPhysicalDeviceProperties about;
 					call Vk.GetPhysicalDeviceProperties: card addr about;
 					card_name is addr about.deviceName;
+					max_side is about.limits.maxImageDimension2D as int;
 					return;
 				;;
 			;;
@@ -962,6 +964,23 @@ phi.Gpu:Library
 	# A quad of texture t's (u, v from 0 to 1) from (x0, y0) to (x1, y1), in pixels from the top left.
 	[Quad: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; f32 u0: 0.0; f32 v0: 0.0; f32 u1: 1.0; f32 v1: 1.0; u32 colour: 0xFFFFFFFF;]
 		call Put: t x0 y0 x1 y1 u0 v0 u1 v1 colour colour;
+	[end]
+
+	# The whole of a texture, turned so many quarters clockwise.
+	[QuadTurned: ptr<GpuTexture> t: 0; f32 x0: 0.0; f32 y0: 0.0; f32 x1: 0.0; f32 y1: 0.0; int turns: 0;]
+		int first: vcount;
+		call Put: t x0 y0 x1 y1 0.0 0.0 1.0 1.0 0xFFFFFFFF 0xFFFFFFFF;
+		if vcount is first or turns is 0 return;
+		# (which corner of the texture each of its vertices' corners shows: clockwise from the top left)
+		int corner: 0 1 2 0 2 3;
+		f32 us: 0.0 1.0 1.0 0.0;
+		f32 vs: 0.0 0.0 1.0 1.0;
+		while int i: 0; i < 6; i++;
+			int c: (corner:i + 4 - turns) & 3;
+			ptr<GpuVertex> p: vertices + (first + i) * sizeof GpuVertex;
+			p.u is us:c;
+			p.v is vs:c;
+		;;
 	[end]
 
 	# A video picture's planes (yuv), drawn from (x0, y0) to (x1, y1) through yuv_matrix.

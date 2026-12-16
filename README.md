@@ -1,7 +1,7 @@
 # PHI Media
 
-A video and audio player written in [PHI](https://github.com/BrandonHilde/PHI). Decoding is done by
-the [PHI Code Library](https://github.com/BrandonHilde/PHI-Code-Library)'s `medialib`, the window,
+A video and audio player, and a picture viewer, written in [PHI](https://github.com/BrandonHilde/PHI). Decoding is done by
+the [PHI Code Library](https://github.com/BrandonHilde/PHI-Code-Library)'s `medialib` and `imagelib`, the window,
 input and sound by SDL3, and everything on screen (the video and the interface) is drawn with Vulkan.
 
 ![Playing a video](docs/video.png)
@@ -21,7 +21,7 @@ distribution's packages), a Vulkan driver, and git for the first build.
 build/phimedia/phimedia song.mp3
 ```
 
-The build takes the four libraries it uses (`medialib`, `fontlib`, `corelib`, `vectorlib`) from the
+The build takes the five libraries it uses (`medialib`, `imagelib`, `fontlib`, `corelib`, `vectorlib`) from the
 PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `formats` branch,
 where the newer decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
 another), or from the folder `PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
@@ -45,11 +45,14 @@ Whatever `medialib` reads:
 | One stream by itself | H.264, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
+And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), BMP, ICO, TGA, QOI
+and PNM (PPM, PGM, PBM, PAM). A photograph with an orientation is shown the right way up.
+
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
 Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, HEVC, DTS, 10-bit, 4:2:2 and interlaced
-H.264.
+H.264. Of pictures: AVIF, TIFF, SVG, HEIC, CMYK JPEGs.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
 
@@ -78,13 +81,27 @@ on the command line. Moving the mouse shows the controls; they fade out while a 
 | O | open a file |
 | Q, Ctrl+W | quit |
 
-Click the picture to play or pause; drag along the seek bar to scrub, and the volume bar to set the
+With a picture open, the rest of its folder's pictures are a key away, in the order of their names:
+
+| Key | Does |
+|---|---|
+| Left, Right (Page Up, Page Down) | the picture before / after |
+| Home, End | the first / last |
+| mouse wheel, + and -, Up and Down | zoom (the wheel's where the mouse is) |
+| 0 | fit it in the window |
+| 1, Z | its own size, and back |
+| drag | move about in it |
+| R | turn it a quarter |
+| Space, click | stop or go on with an animation |
+
+With a video, click the picture to play or pause; drag along the seek bar to scrub, and the volume bar to set the
 volume.
 
 ## How it works
 
 ```
 src/phimedia.phi       the program: window, input, the interface's layout and drawing
+src/player/view.phi    pictures: the folder, zooming and turning, animations
 src/player/play.phi    playing: the file, the sound, the decoder thread, the clock, seeking
 src/player/gpu.phi     the Vulkan renderer: swapchain, textures, a batch of quads a frame
 src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vectorlib), shapes
@@ -112,6 +129,9 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   takes sound in blocks and the raw value moves in steps of tens of milliseconds. Each frame shows the
   newest picture that's due. After a seek, playing holds until the first picture at the new place is
   ready, so sound and picture start together.
+- **Pictures** (`src/player/view.phi`) are decoded whole when they're opened (a 20-megapixel JPEG takes about
+  0.3 s), then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
+  photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares.
 - **Drawing.** Every frame is a list of textured quads in one Vulkan pipeline: the vertex shader
   places pixels, the fragment shader multiplies the texture by the colour. The video is one quad of
   the video texture; the interface is quads of a 1024×1024 atlas holding a white square (flat colour),

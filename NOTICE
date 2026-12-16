@@ -5,6 +5,7 @@ PHI Media is built from the PHI Code Library's sources (https://github.com/Brand
 Apache License 2.0), which build.sh fetches and compiles into the program. A build of PHI Media therefore
 contains that library's code, including what its NOTICE describes: medialib's Opus decoder is a port of
 libopus's fixed-point decoder (Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, and others; BSD
-3-clause), whose notice is in the PHI Code Library's NOTICE and must go with any copy of a build.
+3-clause), whose notice is in the PHI Code Library's NOTICE and must go with any copy of a build. Its VP8 and WebP
+decoders carry tables of libwebp's (Copyright 2010, Google Inc.; BSD 3-clause).
 
 At run time PHI Media uses SDL3 (zlib licence) and the system's Vulkan loader and driver.

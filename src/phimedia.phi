@@ -1,9 +1,8 @@
-# PHI Media: a player for video and sound files, written in PHI.
+# PHI Media: a player for video and sound files, and a viewer for pictures, written in PHI.
 #
 #   phimedia [file]
 #
-# medialib (from the PHI Code Library) reads the files: MP4 (H.264, AAC), WebM (VP8, Vorbis), Ogg
-# Vorbis, MP3 and WAV. SDL3 gives the window, the input and the sound, and Vulkan draws everything
+# medialib (from the PHI Code Library) reads the video and sound, and imagelib the pictures. SDL3 gives the window, the input and the sound, and Vulkan draws everything
 # in it: the video, and an interface of quads from one atlas, with text by fontlib and icons by
 # vectorlib.
 #
@@ -14,6 +13,10 @@
 #   Home / End      start, end               0 ... 9         0% ... 90% of the way through
 #   Q               quit
 #
+# With a picture: Left / Right the one before or after in its folder, Home / End the first and last;
+# the wheel, + and - zoom, 0 fits it in the window and 1 (or Z) shows it at its own size; drag to move about;
+# R turns it; Space stops and starts an animation.
+#
 # A file can also be dropped on the window.
 
 use vendor.sdl3;
@@ -21,6 +24,7 @@ use medialib;
 use player.gpu;
 use player.ui;
 use player.play;
+use player.view;
 
 phi.PhiMedia:Program
 {
@@ -41,6 +45,13 @@ phi.PhiMedia:Program
 	const int LOOP_BUTTON: 9;
 	const int OPEN_BIG: 10;
 	const int CONTROLS: 11;
+	const int PREVIOUS_BUTTON: 12;
+	const int NEXT_BUTTON: 13;
+	const int ZOOM_OUT_BUTTON: 14;
+	const int ZOOM_TEXT: 15;
+	const int ZOOM_IN_BUTTON: 16;
+	const int TURN_BUTTON: 17;
+	const int PAN: 18;              # (dragging the picture)
 
 	const int BARS: 64;
 
@@ -81,6 +92,16 @@ phi.PhiMedia:Program
 	f64 full_x: 0.0;
 	f64 open_x: 0.0;
 	f64 loop_x: 0.0;
+	# a picture's
+	f64 previous_x: 0.0;
+	f64 next_x: 0.0;
+	f64 zoom_out_x: 0.0;
+	f64 zoom_text_x: 0.0;
+	f64 zoom_in_x: 0.0;
+	f64 turn_x: 0.0;
+	f64 drag_x: 0.0;
+	f64 drag_y: 0.0;
+	f64 dragged: 0.0;
 	f64 big_x0: 0.0;
 	f64 big_y0: 0.0;
 	f64 big_x1: 0.0;
@@ -116,6 +137,10 @@ phi.PhiMedia:Program
 	f64 shot_mouse_y: -1.0;
 	int shot_w: 0;
 	int shot_h: 0;
+	int shot_zoom: 0;               # (per cent)
+	int shot_step: 0;
+	int shot_turn: 0;
+	str shot_keys: '';              # (events sent once the file's open: see Script)
 	u64 started_ms: 0;
 
 	f32 levels[64];
@@ -143,9 +168,10 @@ phi.PhiMedia:Program
 	Gpu.clear is BACKDROP_BOTTOM;
 	call MediaLib.Start;
 	call Ui.Start: s;
+	call View.Start;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
-	filters:0.name is 'Video and sound';
-	filters:0.pattern is 'mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
+	filters:0.name is 'Video, sound and pictures';
+	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 
@@ -168,14 +194,20 @@ phi.PhiMedia:Program
 			got is (SDL.PollEvent: addr event);
 		;;
 		else
-			got is (SDL.WaitEventTimeout: addr event 50);
+			got is (SDL.WaitEventTimeout: addr event (Idle));
 		;;
 		while got
 			call Handle: event;
 			got is (SDL.PollEvent: addr event);
 		;;
 		call TakeRequest;
+		if shot_keys.len > 0 and not loading and not has_pending
+			call Script;
+		;;
 		call Play.Update;
+		if (View.Update: (SDL.GetTicks))
+			dirty is true;
+		;;
 		call Tick;
 		if (Busy) or dirty
 			call Pace;
@@ -197,6 +229,7 @@ phi.PhiMedia:Program
 		;;
 	;;
 	call Play.Close;
+	call View.Close;
 	call Gpu.Stop;
 	call SDL.DestroyWindow: window;
 	call SDL.Quit;
@@ -225,6 +258,15 @@ phi.PhiMedia:Program
 		;;
 	[end]
 
+	# How long to wait for something to happen: until an animation's next picture, if that's sooner.
+	[Idle: : int]
+		if View.playing
+			u64 now: (SDL.GetTicks);
+			if View.due_ms <= now return 1;
+			if View.due_ms - now < 50 return (View.due_ms - now) as int;
+		;;
+	[end: 50]
+
 	# Whether frames are to be drawn without waiting for something to happen.
 	[Busy: : bln]
 		if Play.playing or Play.holding or loading or dragging is not NOTHING or shot_ms > 0 return true;
@@ -235,7 +277,8 @@ phi.PhiMedia:Program
 	[end: false]
 
 	# Options before the file: --shot MS OUT [--seek SECONDS] [--pause] [--mouse X Y] [--size W H] FILE draws for MS
-	# milliseconds, writes the window's pixels to OUT (BGRA, its size in the log) and ends.
+	# milliseconds, writes the window's pixels to OUT (BGRA, its size in the log) and ends. (For a picture, also
+	# --zoom PERCENT, --step N pictures on, and --turn N quarters. --keys sends what Script says.)
 	[Options: ptr<u8> args: 0; : ptr<u8>]
 		int pos: 0;
 		while (Starts: args + pos '--')
@@ -261,6 +304,24 @@ phi.PhiMedia:Program
 				shot_w is (Number: number);
 				pos is (Word: args pos number);
 				shot_h is (Number: number);
+			;;
+			elif word is '--zoom'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_zoom is (Number: number);
+			;;
+			elif word is '--step'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_step is (Number: number);
+			;;
+			elif word is '--turn'
+				str number: '';
+				pos is (Word: args pos number);
+				shot_turn is (Number: number);
+			;;
+			elif word is '--keys'
+				pos is (Word: args pos shot_keys);
 			;;
 			elif word is '--mouse'
 				str number: '';
@@ -301,6 +362,93 @@ phi.PhiMedia:Program
 		;;
 	[end: n]
 
+	# Sends SDL the events shot_keys names, as a keyboard and a mouse would: > and < Right and Left, e and h
+	# End and Home, u and d Up and Down, s Space, W and V the wheel up and down where the mouse is, G a drag of
+	# 200 left and 100 up, F a click on the picture, and any other itself.
+	[Script]
+		str keys: '';
+		keys is shot_keys;
+		shot_keys is '';
+		while int i: 0; i < keys.len; i++;
+			u8 c: keys:i;
+			if c is 'W' or c is 'V'
+				SDL_Event e;
+				ptr<SDL_MouseWheelEvent> wheel: addr e as ptr<SDL_MouseWheelEvent>;
+				wheel.type is SDL.EVENT_MOUSE_WHEEL;
+				wheel.y is 1.0;
+				if c is 'V'
+					wheel.y is -1.0;
+				;;
+				bln sent: (SDL.PushEvent: addr e);
+				continue;
+			;;
+			if c is 'G' or c is 'F'
+				f32 x: (w / density / 2.0) as f32;
+				f32 y: (h / density / 2.0) as f32;
+				call Button_: x y true;
+				if c is 'G'
+					while int k: 1; k <= 10; k++;
+						SDL_Event e;
+						ptr<SDL_MouseMotionEvent> motion: addr e as ptr<SDL_MouseMotionEvent>;
+						motion.type is SDL.EVENT_MOUSE_MOTION;
+						motion.x is x - 20.0 * k;
+						motion.y is y - 10.0 * k;
+						bln sent: (SDL.PushEvent: addr e);
+					;;
+					x is x - 200.0;
+					y is y - 100.0;
+				;;
+				call Button_: x y false;
+				continue;
+			;;
+			u32 key: c;
+			when c
+				is '>'
+					key is SDL.SDLK_RIGHT;
+				;;
+				is '<'
+					key is SDL.SDLK_LEFT;
+				;;
+				is 'e'
+					key is SDL.SDLK_END;
+				;;
+				is 'h'
+					key is SDL.SDLK_HOME;
+				;;
+				is 'u'
+					key is SDL.SDLK_UP;
+				;;
+				is 'd'
+					key is SDL.SDLK_DOWN;
+				;;
+				is 's'
+					key is SDL.SDLK_SPACE;
+				;;
+				else
+				;;
+			;;
+			SDL_Event e;
+			ptr<SDL_KeyboardEvent> board: addr e as ptr<SDL_KeyboardEvent>;
+			board.type is SDL.EVENT_KEY_DOWN;
+			board.key is key;
+			bln sent: (SDL.PushEvent: addr e);
+		;;
+	[end]
+
+	[Button_: f32 x: 0.0; f32 y: 0.0; bln down: true;]
+		SDL_Event e;
+		ptr<SDL_MouseButtonEvent> button: addr e as ptr<SDL_MouseButtonEvent>;
+		button.type is SDL.EVENT_MOUSE_BUTTON_UP;
+		if down
+			button.type is SDL.EVENT_MOUSE_BUTTON_DOWN;
+		;;
+		button.button is SDL.BUTTON_LEFT as u8;
+		button.clicks is 1;
+		button.x is x;
+		button.y is y;
+		bln sent: (SDL.PushEvent: addr e);
+	[end]
+
 	[SaveShot]
 		ptr<u8> pixels: (Gpu.Captured);
 		if pixels is 0
@@ -308,6 +456,13 @@ phi.PhiMedia:Program
 			exit 1;
 		;;
 		int wrote: (OS.WriteFile: shot_path pixels Gpu.capture_w * Gpu.capture_h * 4);
+		if View.loaded
+			u32 index: 0;
+			if View.a is not 0
+				index is View.a.index;
+			;;
+			log 'picture ' View.name ' ' View.w 'x' View.h ' level ' View.in_texture ' frame ' index ' of folder ' View.here + 1 '/' View.files ' zoom ' ((View.Scale: w h) * 100.0 + 0.5) as int ' pan ' View.pan_x as int ' ' View.pan_y as int ' turns ' View.turns ' playing ' View.playing ' opened in ' View.took_ms ' ms error ' View.error '\n';
+		;;
 		log 'shot ' Gpu.capture_w 'x' Gpu.capture_h ' format ' Gpu.format ' clock ' (Play.Clock) ' shown ' Play.shown_us ' frames ' Play.frames_shown ' skipped ' Play.frames_skipped ' step ' Play.biggest_step ' long ' Play.long_steps ' latency ' Play.latency_us '\n';
 		running is false;
 		shot_ms is 0;
@@ -342,6 +497,25 @@ phi.PhiMedia:Program
 			return;
 		;;
 		loading is false;
+		if (View.Is: file)
+			call Play.Close;
+			bln good: (View.Open: file);
+			call Opened;
+			while shot_step > 0
+				good is (View.Step: 1);
+				shot_step--;
+			;;
+			while shot_turn > 0
+				call View.Turn;
+				shot_turn--;
+			;;
+			if shot_zoom > 0
+				call View.Actual: w / 2.0 h / 2.0 w h;
+				View.zoom is shot_zoom / 100.0;
+			;;
+			return;
+		;;
+		call View.Close;
 		if (Play.Open: file)
 			str title: '';
 			title is Play.name ' — PHI Media';
@@ -359,6 +533,18 @@ phi.PhiMedia:Program
 			bln titled: (SDL.SetWindowTitle: window 'PHI Media');
 			log 'PHI Media: ' Play.error '\n';
 		;;
+		dirty is true;
+	[end]
+
+	# another picture is open (or should be)
+	[Opened]
+		str title: '';
+		title is View.name ' — PHI Media';
+		bln titled: (SDL.SetWindowTitle: window title);
+		if View.error.len > 0
+			log 'PHI Media: ' View.error '\n';
+		;;
+		moved_ms is (SDL.GetTicks);
 		dirty is true;
 	[end]
 
@@ -415,7 +601,12 @@ phi.PhiMedia:Program
 			if wheel.direction is 1
 				turn is 0.0 - turn;
 			;;
-			if turn > 0.0
+			if View.loaded
+				if turn is not 0.0
+					call View.Zoom: (Float.Pow: 1.2 turn) mouse_x mouse_y w h;
+				;;
+			;;
+			elif turn > 0.0
 				call Volume: 0.05;
 			;;
 			elif turn < 0.0
@@ -438,6 +629,9 @@ phi.PhiMedia:Program
 		bln ctrl: (mods & SDL.KMOD_CTRL) is not 0;
 		bln shift: (mods & SDL.KMOD_SHIFT) is not 0;
 		moved_ms is (SDL.GetTicks);
+		if View.loaded
+			if (PictureKey: key) return;
+		;;
 		if key is SDL.SDLK_SPACE or key is SDL.SDLK_K
 			if not again
 				call TogglePlay;
@@ -509,9 +703,68 @@ phi.PhiMedia:Program
 		;;
 	[end]
 
+	# a key that means something else with a picture: true if it's one
+	[PictureKey: u32 key: 0; : bln]
+		if key is SDL.SDLK_LEFT or key is SDL.SDLK_PAGEUP
+			call Turned: -1;
+		;;
+		elif key is SDL.SDLK_RIGHT or key is SDL.SDLK_PAGEDOWN
+			call Turned: 1;
+		;;
+		elif key is SDL.SDLK_HOME
+			if (View.Far: false)
+				call Opened;
+			;;
+		;;
+		elif key is SDL.SDLK_END
+			if (View.Far: true)
+				call Opened;
+			;;
+		;;
+		elif key is SDL.SDLK_PLUS or key is SDL.SDLK_EQUALS or key is SDL.SDLK_KP_PLUS or key is SDL.SDLK_UP
+			call View.Zoom: 1.25 w / 2.0 h / 2.0 w h;
+		;;
+		elif key is SDL.SDLK_MINUS or key is SDL.SDLK_KP_MINUS or key is SDL.SDLK_DOWN
+			call View.Zoom: 0.8 w / 2.0 h / 2.0 w h;
+		;;
+		elif key is SDL.SDLK_0
+			call View.FitIt;
+		;;
+		elif key is SDL.SDLK_1 or key is SDL.SDLK_Z
+			call View.Actual: w / 2.0 h / 2.0 w h;
+		;;
+		elif key is SDL.SDLK_R
+			call View.Turn;
+		;;
+		elif key is SDL.SDLK_SPACE
+			call View.Toggle;
+		;;
+		else
+			return false;
+		;;
+	[end: true]
+
+	# the next picture in the folder, or the one before
+	[Turned: int by: 1;]
+		if (View.Step: by)
+			call Opened;
+		;;
+		else
+			call Say: 'The only picture here';
+		;;
+	[end]
+
 	[Moved: f64 x: 0.0; f64 y: 0.0;]
 		if x is not mouse_x or y is not mouse_y
 			moved_ms is (SDL.GetTicks);
+		;;
+		if dragging is PAN
+			f64 dx: x - drag_x;
+			f64 dy: y - drag_y;
+			call View.Drag: dx dy w h;
+			dragged is dragged + (Float.Abs: dx) + (Float.Abs: dy);
+			drag_x is x;
+			drag_y is y;
 		;;
 		mouse_x is x;
 		mouse_y is y;
@@ -577,7 +830,38 @@ phi.PhiMedia:Program
 			;;
 			is CONTROLS
 			;;
+			is PREVIOUS_BUTTON
+				call Turned: -1;
+			;;
+			is NEXT_BUTTON
+				call Turned: 1;
+			;;
+			is ZOOM_OUT_BUTTON
+				call View.Zoom: 0.8 w / 2.0 h / 2.0 w h;
+			;;
+			is ZOOM_IN_BUTTON
+				call View.Zoom: 1.25 w / 2.0 h / 2.0 w h;
+			;;
+			is ZOOM_TEXT
+				call View.Actual: w / 2.0 h / 2.0 w h;
+			;;
+			is TURN_BUTTON
+				call View.Turn;
+			;;
 			else
+				if View.loaded
+					# on the picture: two clicks make it full screen; otherwise it's dragged about
+					if clicks >= 2
+						click_at is 0;
+						call ToggleFullscreen;
+						return;
+					;;
+					dragging is PAN;
+					drag_x is mouse_x;
+					drag_y is mouse_y;
+					dragged is 0.0;
+					return;
+				;;
 				# on the picture: one click plays or pauses, two make it full screen
 				if Play.loaded
 					if clicks >= 2
@@ -596,11 +880,30 @@ phi.PhiMedia:Program
 		if dragging is SEEK
 			call Play.Seek: ((Play.duration_us as f64) * drag_fraction) as i64;
 		;;
+		if dragging is PAN and dragged < 4.0 and View.moving
+			# (a click, not a drag: an animation stops or goes on, if it isn't the first of two)
+			click_at is (SDL.GetTicks);
+		;;
 		dragging is NOTHING;
 	[end]
 
 	# What's at (x, y).
 	[Under: f64 x: 0.0; f64 y: 0.0; : int]
+		if View.loaded
+			if bar_alpha < 0.05 or y < bar_top return NOTHING;
+			f64 q: button_r;
+			if (y - row_y) * (y - row_y) <= q * q * 1.4
+				if (Near: x previous_x q) return PREVIOUS_BUTTON;
+				if (Near: x next_x q) return NEXT_BUTTON;
+				if (Near: x zoom_out_x q) return ZOOM_OUT_BUTTON;
+				if (Near: x zoom_text_x q * 1.4) return ZOOM_TEXT;
+				if (Near: x zoom_in_x q) return ZOOM_IN_BUTTON;
+				if (Near: x turn_x q) return TURN_BUTTON;
+				if (Near: x full_x q) return FULL_BUTTON;
+				if (Near: x open_x q) return OPEN_BUTTON;
+			;;
+			return CONTROLS;
+		;;
 		if not Play.loaded
 			if x >= big_x0 and x <= big_x1 and y >= big_y0 and y <= big_y1 return OPEN_BIG;
 		;;
@@ -729,7 +1032,12 @@ phi.PhiMedia:Program
 		;;
 		if click_at is not 0 and now - click_at > 280
 			click_at is 0;
-			call TogglePlay;
+			if View.loaded
+				call View.Toggle;
+			;;
+			else
+				call TogglePlay;
+			;;
 		;;
 		w is Gpu.width;
 		h is Gpu.height;
@@ -742,6 +1050,9 @@ phi.PhiMedia:Program
 		bln show: true;
 		if Play.loaded and Play.has_video and (Play.playing or Play.holding) and dragging is NOTHING
 			show is now - moved_ms < 2500 or (mouse_in and mouse_y >= bar_top and hover is not NOTHING);
+		;;
+		if View.loaded and View.a is not 0
+			show is (now - moved_ms < 2500 and dragging is not PAN) or (mouse_in and mouse_y >= bar_top and hover is not NOTHING);
 		;;
 		f64 target: 0.0;
 		if show
@@ -775,6 +1086,11 @@ phi.PhiMedia:Program
 	[Draw]
 		call Layout;
 		bln fresh: (Play.Present: video_yuv);
+		if View.loaded and not loading
+			call DrawPicture;
+			call DrawOsd;
+			return;
+		;;
 		if not Play.loaded
 			call DrawEmpty;
 		;;
@@ -810,6 +1126,50 @@ phi.PhiMedia:Program
 		full_x is w - m - button_r + 4.0 * s;
 		open_x is full_x - button_r * 2.0;
 		loop_x is open_x - button_r * 2.0;
+		if View.loaded
+			bar_top is h - 64.0 * s;
+			previous_x is play_x;
+			next_x is previous_x + button_r * 2.0;
+			zoom_out_x is next_x + button_r * 2.6;
+			zoom_text_x is zoom_out_x + button_r * 2.5;
+			zoom_in_x is zoom_text_x + button_r * 2.5;
+			turn_x is zoom_in_x + button_r * 2.4;
+		;;
+	[end]
+
+	[DrawPicture]
+		call DrawBackdrop;
+		call View.Draw: w h;
+		if View.a is 0
+			call Ui.TextCentred: Ui.BODY w / 2.0 h / 2.0 View.error 0xFFFF7070 w - (60.0 * s) as int;
+		;;
+		f64 a: bar_alpha;
+		if a <= 0.0 return;
+		call Ui.Fade: 0 0 w 90.0 * s (Ui.Alpha: 0xA0000000 a) 0x00000000;
+		int most: w - (40.0 * s) as int;
+		call Ui.Text: Ui.LARGE 20.0 * s 36.0 * s View.name (Ui.Alpha: 0xFFFFFFFF a) most;
+		call Ui.Text: Ui.SMALL 20.0 * s 58.0 * s View.about (Ui.Alpha: 0x99FFFFFF a) most;
+		call Ui.Fade: 0 bar_top w h 0x00000000 (Ui.Alpha: 0xD0000000 a);
+		if View.files > 1
+			call Button: PREVIOUS_BUTTON previous_x Ui.PREVIOUS a false;
+			call Button: NEXT_BUTTON next_x Ui.NEXT a false;
+		;;
+		if View.a is not 0
+			call Button: ZOOM_OUT_BUTTON zoom_out_x Ui.ZOOM_OUT a false;
+			call Button: ZOOM_IN_BUTTON zoom_in_x Ui.ZOOM_IN a false;
+			call Button: TURN_BUTTON turn_x Ui.TURN a false;
+			u32 colour: 0xFFE8E8EC;
+			if hover is ZOOM_TEXT
+				colour is 0xFFFFFFFF;
+			;;
+			call Ui.TextCentred: Ui.BODY zoom_text_x row_y + 5.0 * s (((View.Scale: w h) * 100.0 + 0.5) as int '%') (Ui.Alpha: colour a);
+		;;
+		int screen_icon: Ui.FULLSCREEN;
+		if (Fullscreen)
+			screen_icon is Ui.WINDOWED;
+		;;
+		call Button: FULL_BUTTON full_x screen_icon a false;
+		call Button: OPEN_BUTTON open_x Ui.OPEN a false;
 	[end]
 
 	[DrawBackdrop]
@@ -911,7 +1271,7 @@ phi.PhiMedia:Program
 			big_x1 is 0.0;
 			return;
 		;;
-		call Ui.TextCentred: Ui.BODY cx cy + 104.0 * s 'Drop a video or sound file here, or open one' 0xA0FFFFFF w - (60.0 * s) as int;
+		call Ui.TextCentred: Ui.BODY cx cy + 104.0 * s 'Drop a video, a sound or a picture here, or open one' 0xA0FFFFFF w - (60.0 * s) as int;
 		# the open button
 		f64 bw: (Ui.Measure: Ui.BODY 'Open a file') + 64.0 * s;
 		f64 bh: 42.0 * s;

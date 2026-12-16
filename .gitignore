@@ -11,6 +11,8 @@ src/vectorlib.phi
 src/vectorlib/
 src/medialib.phi
 src/medialib/
+src/imagelib.phi
+src/imagelib/
 *.philib
 
 # Video, sound and pictures: the repository keeps to code and documents

@@ -4,8 +4,8 @@
 #   ./build.sh                 build into build/phimedia/
 #   ./build.sh run [file]      build, then play a file
 #
-# PHI Media uses four libraries of the PHI Code Library: medialib (reading and decoding the files),
-# fontlib and corelib (text), and vectorlib (icons). They come from the folder PHI_CODE_LIBRARY
+# PHI Media uses five libraries of the PHI Code Library: medialib (reading and decoding video and
+# sound), imagelib (pictures), fontlib and corelib (text), and vectorlib (icons). They come from the folder PHI_CODE_LIBRARY
 # names, or from a copy cloned into .deps/ the first time (its branch PHI_CODE_LIBRARY_BRANCH, by
 # default formats: the newer decoders are there until they're in main), and are copied into src/
 # beside the program each build, so they're compiled with it.
@@ -29,7 +29,7 @@ fi
 
 # each library's main file and its folder of modules, beside the program (where their `use` lines
 # look for each other)
-for entry in core:corelib font:fontlib vector:vectorlib media:medialib; do
+for entry in core:corelib font:fontlib vector:vectorlib media:medialib image:imagelib; do
 	IFS=: read -r folder name <<<"$entry"
 	rm -rf "src/$name"
 	cp "$library/libs/$folder/$name.phi" src/
