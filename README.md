@@ -45,14 +45,15 @@ Whatever `medialib` reads:
 | One stream by itself | H.264, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
-And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), BMP, ICO, TGA, QOI
-and PNM (PPM, PGM, PBM, PAM). A photograph with an orientation is shown the right way up.
+And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF, TIFF (a
+scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM). A print's CMYK JPEG is shown in RGB. A photograph with an orientation is shown the right way up.
 
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
 Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, HEVC, DTS, 10-bit, 4:2:2 and interlaced
-H.264. Of pictures: AVIF, TIFF, SVG, HEIC, CMYK JPEGs.
+H.264. Of pictures: SVG, HEIC, JPEG XL, and AVIFs that move (their still picture shows). Color profiles
+and HDR's curves aren't applied to pictures.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
 
@@ -130,7 +131,7 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   newest picture that's due. After a seek, playing holds until the first picture at the new place is
   ready, so sound and picture start together.
 - **Pictures** (`src/player/view.phi`) are decoded whole when they're opened (a 20-megapixel JPEG takes about
-  0.3 s), then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
+  0.3 s), the folder's next one on a thread of its own while this one's looked at, then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
   photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares.
 - **Drawing.** Every frame is a list of textured quads in one Vulkan pipeline: the vertex shader
   places pixels, the fragment shader multiplies the texture by the colour. The video is one quad of

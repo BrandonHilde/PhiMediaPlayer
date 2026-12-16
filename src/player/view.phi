@@ -10,12 +10,20 @@
 # A photograph has many times a window's pixels, and drawn small straight from them it would sparkle. So
 # it's kept at half its size too, and half that, as they're needed, and drawn from the one nearest above the
 # size it's shown at.
+#
+# Reading one takes a moment, so the next (or the one before, going that way) is read while this one's
+# looked at, on a thread of its own. Only one's read at a time, and nothing else of imagelib's is called
+# meanwhile (Settle waits for it): what an animation needs to go on isn't ready to be shared, so
+# nothing's read ahead from one.
 
 use vendor.sdl3;
 use vendor.vulkan;
 use imagelib;
+use medialib;
 use memory.mem;
+use user.threads;
 use player.gpu;
+use player.pool;
 
 phi.View:Library
 {
@@ -38,6 +46,7 @@ phi.View:Library
 	bln playing: false;
 	u64 due_ms: 0;                      # when the next one's to be shown
 	u64 took_ms: 0;                     # how long the file took to read and decode
+	u64 waited_ms: 0;                   # and how much of that was waited for
 	int plays: 0;                       # how many times it's been through
 
 	# the picture at each size: level 0 is the file's own, and each the half of the one before
@@ -47,6 +56,21 @@ phi.View:Library
 	int in_texture: -1;                 # the one the texture has
 	ptr<GpuTexture> texture: 0;
 	ptr<GpuTexture> check: 0;
+
+	# the picture being read, or read and not shown yet (Load fills these in)
+	str ahead_path: '';
+	bln ahead_done: false;              # there's something in them
+	str ahead_error: '';
+	ptr<u8> ahead_bytes: 0;
+	u32 ahead_n: 0;
+	ptr<ImgAnimation> ahead_a: 0;
+	bln ahead_clear: false;
+	u64 ahead_took: 0;
+	ptr<u32> ahead_level[12];
+	int ahead_w[12];
+	int ahead_h[12];
+	int ahead_thread: -1;
+	int way: 1;                         # which way the folder's being gone through
 
 	# how it's shown
 	f64 zoom: 0.0;                      # screen pixels to one of the picture's; 0: as fits
@@ -67,6 +91,8 @@ phi.View:Library
 		call ImageLib.Start;
 		# (48 megapixel phones, and then some; DEFAULT_MAX_PIXELS is for web pages)
 		Img.max_pixels is 250 * 1000 * 1000;
+		Img.avif is addr MdAvif.ForImg;
+		MdAvif.run_jobs is addr Pool.Av1;
 		texture is (Gpu.NewTexture: 16 16 Vk.FORMAT_B8G8R8A8_UNORM);
 		check is (Gpu.NewTexture: CHECK CHECK Vk.FORMAT_B8G8R8A8_UNORM);
 		while int i: 0; i < CHECK * CHECK; i++;
@@ -103,7 +129,7 @@ phi.View:Library
 			;;
 			end_++ c as chr;
 		;;
-		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam';
+		str known: 'jpg' 'jpeg' 'jpe' 'jfif' 'png' 'apng' 'gif' 'webp' 'bmp' 'dib' 'ico' 'cur' 'tga' 'qoi' 'ppm' 'pgm' 'pbm' 'pnm' 'pam' 'tif' 'tiff' 'avif' 'avifs';
 		while int i: 0; i < known.len; i++;
 			if end_ is known:i return true;
 		;;
@@ -124,10 +150,108 @@ phi.View:Library
 		str which: '';
 		which is file;
 		call Drop;
+		call Settle;
 		path is which;
 		call List;
+		way is 1;
 		loaded is true;
 	[end: (Read)]
+
+	# ---------------------------------------------------------------- reading, perhaps ahead
+
+	# ahead_path read and decoded, and what drawing it small needs
+	[Load]
+		u64 began: (SDL.GetTicks);
+		ahead_error is '';
+		ahead_done is true;
+		i64 size: (OS.FileSize: ahead_path);
+		if size <= 0 or size > 2000000000
+			ahead_error is 'it can't be read';
+			return;
+		;;
+		ahead_bytes is new u8[size as int];
+		if ahead_bytes is 0
+			ahead_error is 'not enough memory';
+			return;
+		;;
+		int got: (OS.ReadFile: ahead_path ahead_bytes size as int);
+		if got <= 0
+			ahead_error is 'it can't be read';
+			return;
+		;;
+		ahead_n is got as u32;
+		if (Img.Format: ahead_bytes ahead_n) is Img.AVIF
+			call Pool.Start: 14;
+		;;
+		ahead_a is (Img.OpenAnimation: ahead_bytes ahead_n);
+		if ahead_a is 0
+			ahead_error is Img.error;
+			return;
+		;;
+		ahead_level:0 is ahead_a.frame.pixels;
+		ahead_w:0 is ahead_a.w;
+		ahead_h:0 is ahead_a.h;
+		ahead_clear is (Clear: ahead_level:0 ahead_a.w * ahead_a.h);
+		int i: 0;
+		while i + 1 < LEVELS and ahead_w:i * ahead_h:i > 4000000
+			ahead_level:(i + 1) is (Halved: ahead_level:i ahead_w:i ahead_h:i);
+			if ahead_level:(i + 1) is 0
+				break;
+			;;
+			ahead_w:(i + 1) is (ahead_w:i + 1) / 2;
+			ahead_h:(i + 1) is (ahead_h:i + 1) / 2;
+			i++;
+		;;
+		ahead_took is (SDL.GetTicks) - began;
+	[end]
+
+	[LoadThread: int id: 0;]
+		call Load;
+	[end]
+
+	# waits for what's being read ahead, if anything is
+	[Settle]
+		if ahead_thread < 0 return;
+		call Threads.Wait: ahead_thread;
+		ahead_thread is -1;
+	[end]
+
+	[DropAhead]
+		call Settle;
+		while int i: 1; i < LEVELS; i++;
+			ptr<u32> p: ahead_level:i;
+			if p is not 0
+				free p;
+			;;
+			ahead_level:i is 0;
+		;;
+		ahead_level:0 is 0;
+		if ahead_a is not 0
+			call Img.CloseAnimation: ahead_a;
+			ahead_a is 0;
+		;;
+		if ahead_bytes is not 0
+			free ahead_bytes;
+			ahead_bytes is 0;
+		;;
+		ahead_done is false;
+	[end]
+
+	# the folder's next picture that way started on
+	[Ahead]
+		if moving or files < 2 or here < 0 return;
+		int i: here + way;
+		if i < 0
+			i is files - 1;
+		;;
+		if i >= files
+			i is 0;
+		;;
+		call DropAhead;
+		ahead_path is folder;
+		ahead_path++ names + starts:i;
+		ahead_thread is (Threads.Start: addr LoadThread 0 StackSize.HUGE);
+	[end]
 
 	# the picture at path: what's shown starts afresh
 	[Read: : bln]
@@ -143,39 +267,41 @@ phi.View:Library
 			i++;
 		;;
 		u64 began: (SDL.GetTicks);
-		i64 size: (OS.FileSize: path);
-		if size <= 0 or size > 2000000000
-			error is 'Can't read ' name;
+		call Settle;
+		if not ahead_done or ahead_path is not path
+			call DropAhead;
+			ahead_path is path;
+			call Load;
+		;;
+		waited_ms is (SDL.GetTicks) - began;
+		took_ms is ahead_took;
+		if ahead_a is 0
+			error is name ': ' ahead_error;
+			call DropAhead;
+			call Ahead;
 			return false;
 		;;
-		bytes is new u8[size as int];
-		if bytes is 0
-			error is 'Not enough memory for ' name;
-			return false;
+		# what was read is this one's now
+		bytes is ahead_bytes;
+		bytes_n is ahead_n;
+		a is ahead_a;
+		while int k: 0; k < LEVELS; k++;
+			level_pixels:k is ahead_level:k;
+			level_w:k is ahead_w:k;
+			level_h:k is ahead_h:k;
+			ahead_level:k is 0;
 		;;
-		int got: (OS.ReadFile: path bytes size as int);
-		if got <= 0
-			error is 'Can't read ' name;
-			return false;
-		;;
-		bytes_n is got as u32;
-		a is (Img.OpenAnimation: bytes bytes_n);
-		if a is 0
-			error is name ': ' Img.error;
-			return false;
-		;;
+		see_through is ahead_clear;
+		ahead_bytes is 0;
+		ahead_a is 0;
+		ahead_done is false;
 		w is a.w;
 		h is a.h;
 		moving is a.gif is not 0 or a.frames is not 0;
 		playing is moving;
 		plays is 0;
 		due_ms is (SDL.GetTicks) + (Delay);
-		took_ms is (SDL.GetTicks) - began;
-		level_pixels:0 is a.frame.pixels;
-		level_w:0 is w;
-		level_h:0 is h;
-		see_through is (Clear);
-		when (Img.Format: bytes got as u32)
+		when (Img.Format: bytes bytes_n)
 			is Img.JPEG
 				about is 'JPEG';
 			;;
@@ -200,6 +326,12 @@ phi.View:Library
 			is Img.QOI
 				about is 'QOI';
 			;;
+			is Img.TIFF
+				about is 'TIFF';
+			;;
+			is Img.AVIF
+				about is 'AVIF';
+			;;
 			else
 				about is 'PNM';
 			;;
@@ -211,6 +343,7 @@ phi.View:Library
 		if files > 1 and here >= 0
 			about++ '  ·  ' here + 1 ' of ' files;
 		;;
+		call Ahead;
 	[end: true]
 
 	# the picture given back, but not the folder's list
@@ -241,6 +374,7 @@ phi.View:Library
 	[end]
 
 	[Close]
+		call DropAhead;
 		call Drop;
 		loaded is false;
 		error is '';
@@ -248,10 +382,8 @@ phi.View:Library
 		here is -1;
 	[end]
 
-	# whether anything shows through it
-	[Clear: : bln]
-		ptr<u32> p: level_pixels:0;
-		int n: w * h;
+	# whether anything shows through any of these
+	[Clear: ptr<u32> p: 0; int n: 0; : bln]
 		unsafe
 			while int i: 0; i < n; i++;
 				if p:i < 0xFF000000 return true;
@@ -375,6 +507,7 @@ phi.View:Library
 	# to the next picture in the folder, or (by -1) the one before, round and round; false if there's no other
 	[Step: int by: 1; : bln]
 		if files < 1 or (files is 1 and here is 0) return false;
+		way is by;
 		here is here + by;
 		if here < 0
 			here is files - 1;
@@ -389,8 +522,10 @@ phi.View:Library
 	[Far: bln last: false; : bln]
 		if files < 1 return false;
 		here is 0;
+		way is 1;
 		if last
 			here is files - 1;
+			way is -1;
 		;;
 	[end: (Go)]
 
@@ -634,15 +769,21 @@ phi.View:Library
 		in_texture is want;
 	[end]
 
-	# the next level: each pixel four of this one's, mixed by how much of each shows
+	# the next level made from this one
 	[Halve: int from: 0; : bln]
-		int sw: level_w:from;
-		int sh: level_h:from;
+		ptr<u32> d: (Halved: level_pixels:from level_w:from level_h:from);
+		if d is 0 return false;
+		level_pixels:(from + 1) is d;
+		level_w:(from + 1) is (level_w:from + 1) / 2;
+		level_h:(from + 1) is (level_h:from + 1) / 2;
+	[end: true]
+
+	# a picture at half its size: each pixel four of its, mixed by how much of each shows; 0 if there's no memory
+	[Halved: ptr<u32> s: 0; int sw: 0; int sh: 0; : ptr<u32>]
 		int dw: (sw + 1) / 2;
 		int dh: (sh + 1) / 2;
 		ptr<u32> d: new u32[dw * dh];
-		if d is 0 return false;
-		ptr<u32> s: level_pixels:from;
+		if d is 0 return d;
 		unsafe
 			while int y: 0; y < dh; y++;
 				ptr<u32> p: s + (y * 2 * sw) * 4;
@@ -684,10 +825,7 @@ phi.View:Library
 				;;
 			;;
 		;;
-		level_pixels:(from + 1) is d;
-		level_w:(from + 1) is dw;
-		level_h:(from + 1) is dh;
-	[end: true]
+	[end: d]
 
 	# squares of two greys where it's seen through, as far as the window goes
 	[Checks: f64 x0: 0.0; f64 y0: 0.0; f64 x1: 0.0; f64 y1: 0.0; int ww: 0; int wh: 0;]

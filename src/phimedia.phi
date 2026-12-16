@@ -141,6 +141,7 @@ phi.PhiMedia:Program
 	int shot_step: 0;
 	int shot_turn: 0;
 	str shot_keys: '';              # (events sent once the file's open: see Script)
+	u64 script_at: 0;
 	u64 started_ms: 0;
 
 	f32 levels[64];
@@ -171,7 +172,7 @@ phi.PhiMedia:Program
 	call View.Start;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
 	filters:0.name is 'Video, sound and pictures';
-	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
+	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 
@@ -201,7 +202,7 @@ phi.PhiMedia:Program
 			got is (SDL.PollEvent: addr event);
 		;;
 		call TakeRequest;
-		if shot_keys.len > 0 and not loading and not has_pending
+		if shot_keys.len > 0 and not loading and not has_pending and (SDL.GetTicks) >= script_at
 			call Script;
 		;;
 		call Play.Update;
@@ -364,13 +365,20 @@ phi.PhiMedia:Program
 
 	# Sends SDL the events shot_keys names, as a keyboard and a mouse would: > and < Right and Left, e and h
 	# End and Home, u and d Up and Down, s Space, W and V the wheel up and down where the mouse is, G a drag of
-	# 200 left and 100 up, F a click on the picture, and any other itself.
+	# 200 left and 100 up, F a click on the picture, a . half a second's wait, and any other itself.
 	[Script]
 		str keys: '';
 		keys is shot_keys;
 		shot_keys is '';
 		while int i: 0; i < keys.len; i++;
 			u8 c: keys:i;
+			if c is '.'
+				while int j: i + 1; j < keys.len; j++;
+					shot_keys++ keys:j as chr;
+				;;
+				script_at is (SDL.GetTicks) + 500;
+				return;
+			;;
 			if c is 'W' or c is 'V'
 				SDL_Event e;
 				ptr<SDL_MouseWheelEvent> wheel: addr e as ptr<SDL_MouseWheelEvent>;
@@ -461,7 +469,7 @@ phi.PhiMedia:Program
 			if View.a is not 0
 				index is View.a.index;
 			;;
-			log 'picture ' View.name ' ' View.w 'x' View.h ' level ' View.in_texture ' frame ' index ' of folder ' View.here + 1 '/' View.files ' zoom ' ((View.Scale: w h) * 100.0 + 0.5) as int ' pan ' View.pan_x as int ' ' View.pan_y as int ' turns ' View.turns ' playing ' View.playing ' opened in ' View.took_ms ' ms error ' View.error '\n';
+			log 'picture ' View.name ' ' View.w 'x' View.h ' level ' View.in_texture ' frame ' index ' of folder ' View.here + 1 '/' View.files ' zoom ' ((View.Scale: w h) * 100.0 + 0.5) as int ' pan ' View.pan_x as int ' ' View.pan_y as int ' turns ' View.turns ' playing ' View.playing ' opened in ' View.took_ms ' ms, waited ' View.waited_ms ' error ' View.error '\n';
 		;;
 		log 'shot ' Gpu.capture_w 'x' Gpu.capture_h ' format ' Gpu.format ' clock ' (Play.Clock) ' shown ' Play.shown_us ' frames ' Play.frames_shown ' skipped ' Play.frames_skipped ' step ' Play.biggest_step ' long ' Play.long_steps ' latency ' Play.latency_us '\n';
 		running is false;
@@ -543,6 +551,9 @@ phi.PhiMedia:Program
 		bln titled: (SDL.SetWindowTitle: window title);
 		if View.error.len > 0
 			log 'PHI Media: ' View.error '\n';
+		;;
+		if shot_ms > 0
+			log 'opened ' View.name ' read in ' View.took_ms ' waited ' View.waited_ms '\n';
 		;;
 		moved_ms is (SDL.GetTicks);
 		dirty is true;
