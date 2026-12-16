@@ -145,7 +145,7 @@ phi.PhiMedia:Program
 	call Ui.Start: s;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
 	filters:0.name is 'Video and sound';
-	filters:0.pattern is 'mp4;m4v;m4a;mov;webm;mkv;mp3;ogg;oga;wav';
+	filters:0.pattern is 'mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 
@@ -823,6 +823,10 @@ phi.PhiMedia:Program
 		;;
 		f64 vw: video_yuv.y.w;
 		f64 vh: video_yuv.y.h;
+		if Play.shape > 0.0
+			# (a DVD's samples aren't square: it says what shape the whole is)
+			vw is vh * Play.shape;
+		;;
 		f64 fit: w / vw;
 		if h / vh < fit
 			fit is h / vh;

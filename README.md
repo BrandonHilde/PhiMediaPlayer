@@ -22,8 +22,8 @@ build/phimedia/phimedia song.mp3
 ```
 
 The build takes the four libraries it uses (`medialib`, `fontlib`, `corelib`, `vectorlib`) from the
-PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `av1` branch,
-where the AV1 and Opus decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
+PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `formats` branch,
+where the newer decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
 another), or from the folder `PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
 updates it.
 
@@ -37,14 +37,19 @@ Whatever `medialib` reads:
 
 | Container | Video | Sound |
 |---|---|---|
-| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), AV1 (Main profile, 8- and 10-bit) | AAC-LC, MP3, Opus |
-| WebM | VP8, AV1 (Main profile, 8- and 10-bit) | Vorbis, Opus |
-| Ogg | | Vorbis, Opus |
-| MP3 | | MP3 |
-| WAV | | PCM (8 to 32 bits, float) |
+| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), AV1 (Main profile, 8- and 10-bit), MPEG-2, MPEG-1 | AAC, MP3, Opus, ALAC, FLAC, AC-3, E-AC-3, PCM |
+| Matroska (MKV, WebM) | H.264, AV1, VP8, MPEG-2, MPEG-1 | Vorbis, Opus, AAC, MP3, MP2, FLAC, ALAC, AC-3, E-AC-3, PCM |
+| MPEG transport stream (TS, M2TS) and program stream (MPG, VOB) | MPEG-2, MPEG-1, H.264 | MP2, AC-3, E-AC-3, AAC |
+| AVI | H.264, MPEG-2, MPEG-1, VP8 | MP3, MP2, AC-3, AAC, PCM |
+| Ogg | | Vorbis, Opus, FLAC |
+| One stream by itself | H.264, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
+| WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
-Not yet (in medialib): VP9, HEVC, FLAC, 10-bit H.264, interlaced H.264, HE-AAC's extra bands (it
-plays the core, at half the rate).
+AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
+Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
+
+Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, HEVC, DTS, 10-bit, 4:2:2 and interlaced
+H.264.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
 

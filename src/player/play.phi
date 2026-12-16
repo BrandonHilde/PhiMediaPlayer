@@ -74,7 +74,9 @@ phi.Play:Library
 	int slot_w[6];
 	int slot_h[6];
 	int slot_bits[6];                   # its samples' bits: 8 (a byte each) or 10 (two bytes each)
+	f64 slot_shape[6];                  # its width over its height as it's to be shown; 0 as it is
 	i64 slot_us[6];
+	f64 shape: 0.0;                     # (the picture on the screen's)
 	int slot_state[6];
 	u32 slot_gen[6];
 	u32 seek_gen: 0;
@@ -328,16 +330,38 @@ phi.Play:Library
 			is MdMedia.MP4
 				about is 'MP4';
 			;;
+			is MdMedia.FLAC
+				about is 'FLAC';
+			;;
+			is MdMedia.AVI
+				about is 'AVI';
+			;;
+			is MdMedia.TS
+				about is 'MPEG TS';
+			;;
+			is MdMedia.PS
+				about is 'MPEG PS';
+			;;
+			is MdMedia.STREAM
+				# (a codec's stream by itself: named for it)
+				about is (CodecName: m.codec);
+				if has_video
+					about is (CodecName: m.vcodec);
+				;;
+			;;
 			else
 				about is 'Media';
 			;;
 		;;
-		if has_video
+		if has_video and m.format is MdMedia.STREAM
+			about++ '  ·  ' width '×' height;
+		;;
+		elif has_video
 			about++ '  ·  ' (CodecName: m.vcodec) ' ' width '×' height;
 		;;
 		if has_audio
 			about++ '  ·  ';
-			if m.format is not MdMedia.MP3 and not (m.format is MdMedia.WAV and m.codec is MdMedia.CODEC_PCM)
+			if m.format is not MdMedia.MP3 and m.format is not MdMedia.FLAC and m.format is not MdMedia.STREAM and not (m.format is MdMedia.WAV and m.codec is MdMedia.CODEC_PCM)
 				about++ (CodecName: m.codec) ' ';
 			;;
 			about++ m.rate / 1000 '.' (m.rate % 1000) / 100 ' kHz';
@@ -408,6 +432,21 @@ phi.Play:Library
 			;;
 			is MdMedia.CODEC_FLAC
 				return 'FLAC';
+			;;
+			is MdMedia.CODEC_ALAC
+				return 'ALAC';
+			;;
+			is MdMedia.CODEC_MP2
+				return 'MP2';
+			;;
+			is MdMedia.CODEC_AC3
+				return 'AC-3';
+			;;
+			is MdMedia.CODEC_EAC3
+				return 'E-AC-3';
+			;;
+			is MdMedia.CODEC_MPEG2
+				return 'MPEG-2';
 			;;
 			is MdMedia.CODEC_VP9
 				return 'VP9';
@@ -793,6 +832,7 @@ phi.Play:Library
 		call Gpu.Changed: yuv.u;
 		call Gpu.Changed: yuv.v;
 		shown_us is slot_us:pick;
+		shape is slot_shape:pick;
 		have_picture is true;
 		frames_shown++;
 		locked frames_lock
@@ -828,6 +868,9 @@ phi.Play:Library
 		elif video.codec is MdMedia.CODEC_H264
 			matrix is video.h264.sps.matrix;
 			full is video.h264.sps.full_range;
+		;;
+		elif video.codec is MdMedia.CODEC_MPEG2
+			matrix is video.mpeg2.matrix;
 		;;
 		bln hd: (matrix is 1 or ((matrix is 2 or matrix is 0) and height >= 720));
 		f64 kr: 0.299;
@@ -1016,6 +1059,10 @@ phi.Play:Library
 			slot_h:slot is h;
 			slot_bits:slot is bits;
 			slot_us:slot is video.us;
+			slot_shape:slot is 0.0;
+			if video.aspect_w > 0 and video.aspect_h > 0
+				slot_shape:slot is (video.aspect_w as f64) / (video.aspect_h as f64);
+			;;
 			locked frames_lock
 				if gen is seek_gen
 					slot_gen:slot is gen;
