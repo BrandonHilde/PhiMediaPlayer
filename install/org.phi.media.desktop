@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PHI Media
+GenericName=Media Player
+Comment=Play video and sound, and look at pictures
+Exec=@BIN@/phimedia %f
+Icon=org.phi.media
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+Keywords=video;music;photo;picture;gallery;player;viewer;
+MimeType=video/mp4;video/x-m4v;video/quicktime;video/webm;video/x-matroska;video/x-msvideo;video/mpeg;video/mp2t;video/3gpp;audio/mpeg;audio/mp4;audio/aac;audio/ac3;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/x-wav;audio/vnd.wave;audio/x-matroska;image/jpeg;image/png;image/apng;image/gif;image/webp;image/avif;image/tiff;image/bmp;image/svg+xml;image/svg+xml-compressed;image/x-tga;image/vnd.microsoft.icon;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-bitmap;image/x-portable-anymap;

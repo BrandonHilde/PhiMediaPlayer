@@ -35,6 +35,14 @@ Text is drawn in the first of these fonts that's installed: Noto Sans, Adwaita S
 Sans, DejaVu Sans, Droid Sans. Droid Sans Fallback, if installed, covers the characters those don't
 have (in file names in Chinese, Japanese or Korean, say).
 
+To install it for everyone who uses the computer, with an entry in the applications menu (it isn't made anything's
+default player):
+
+```
+sudo ./install.sh             # into /usr/local; again after a new build
+sudo ./install.sh --remove
+```
+
 ## What it plays
 
 Whatever `medialib` reads:
