@@ -138,7 +138,7 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
 
 - **A pool of threads for AV1, HEVC and H.264** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
   tiles, loop filter and motion field across them through its `run_jobs` hook (a library starts no
-  threads of its own). A 4K AV1 frame takes about 28 ms this way on a Core Ultra 9 185H, where
+  threads of its own). A 4K AV1 frame takes about 18 ms this way on a Core Ultra 9 185H, where
   23.976 frames a second needs 41.7.
   HEVC's and H.264's read one picture's bits on one thread while others make the picture before it, with the busiest
   loops eight samples at a time (PHI's `vec`): about 25 ms a picture at 4K (HEVC at 25 Mbit/s, H.264 at 35), so 4K at

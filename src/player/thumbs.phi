@@ -13,6 +13,7 @@ use imagelib;
 use medialib;
 use medialib.hevcvec;
 use medialib.h264vec;
+use medialib.av1vec;
 use memory.mem;
 use svglib;
 use player.fonts;
@@ -64,6 +65,7 @@ phi.Thumbs:Library
 		Img.avif is addr MdAvif.ForImg;
 		call MdHevcVec.Use;
 		call MdH264Vec.Use;
+		call MdAv1Vec.Use;
 		Img.svg is addr Svg.ForImg;
 		Svg.font is addr Fonts.For;
 		Svg.least is 240;

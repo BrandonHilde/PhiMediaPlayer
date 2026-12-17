@@ -15,6 +15,7 @@ use vendor.sdl3;
 use medialib;
 use medialib.hevcvec;
 use medialib.h264vec;
+use medialib.av1vec;
 use memory.mem;
 use user.threads;
 use player.gpu;
@@ -148,6 +149,7 @@ phi.Play:Library
 			# pictures' colours are made on them too
 			if video is not 0 and video.av1 is not 0
 				call Pool.Start: 14;
+				call MdAv1Vec.Use;
 				video.av1.run_jobs is addr Pool.Av1;
 			;;
 			if video is not 0 and video.h264 is not 0
