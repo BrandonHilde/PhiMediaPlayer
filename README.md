@@ -136,13 +136,13 @@ src/player/ui.phi      the drawing kit: the atlas, text (fontlib), icons (vector
 src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shaders.py
 ```
 
-- **A pool of threads for AV1 and HEVC** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
+- **A pool of threads for AV1, HEVC and H.264** (`src/player/pool.phi`, 14 threads): the AV1 decoder splits a frame's
   tiles, loop filter and motion field across them through its `run_jobs` hook (a library starts no
   threads of its own). A 4K AV1 frame takes about 28 ms this way on a Core Ultra 9 185H, where
   23.976 frames a second needs 41.7.
-  HEVC's reads one picture's bits on one thread while up to seven others make the picture before it, with the busiest
-  loops eight samples at a time (PHI's `vec`): about 23 ms a picture at 4K and 25 Mbit/s, so 4K at 30 pictures a
-  second plays in real time, and at 60 it won't keep up. A phone's 12-megapixel HEIC opens in about 0.3 s.
+  HEVC's and H.264's read one picture's bits on one thread while others make the picture before it, with the busiest
+  loops eight samples at a time (PHI's `vec`): about 25 ms a picture at 4K (HEVC at 25 Mbit/s, H.264 at 35), so 4K at
+  30 pictures a second plays in real time, and at 60 it won't keep up. A phone's 12-megapixel HEIC opens in about 0.3 s.
 - **Colour on the GPU.** A picture goes to the GPU as its three planes (Y, U and V textures, one byte a
   sample, or two for 10-bit AV1: R16) and a second pipeline's fragment shader makes it RGB with BT.709, BT.601 or BT.2020's matrix,
   in video or full range, as the stream says (`Play.SetColours`). A 4K picture is 12 MB this way, not 33.
@@ -194,8 +194,8 @@ ffmpeg -f rawvideo -pixel_format bgra -video_size 1280x720 -i /tmp/shot.raw shot
 ```
 
 Measured on an Intel Arc (Meteor Lake) laptop: 1280×720 and 1920×1080 H.264 at 30 fps and 854×480
-VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 9 ms a frame at 720p and
-20 ms at 1080p, so 1080p at 60 fps won't keep up.
+VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 6 ms a frame at
+1080p (8 Mbit/s), and 1080p at 60 fps keeps up (2 of 235 skipped in 4 seconds at 15 Mbit/s).
 
 ## Limits
 

@@ -12,6 +12,7 @@ use vendor.sdl3;
 use imagelib;
 use medialib;
 use medialib.hevcvec;
+use medialib.h264vec;
 use memory.mem;
 use svglib;
 use player.fonts;
@@ -62,6 +63,7 @@ phi.Thumbs:Library
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
 		call MdHevcVec.Use;
+		call MdH264Vec.Use;
 		Img.svg is addr Svg.ForImg;
 		Svg.font is addr Fonts.For;
 		Svg.least is 240;

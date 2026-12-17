@@ -1,4 +1,4 @@
-# PHI Media's threads for work that splits: the AV1 decoder's tiles, loop filter and motion field, and HEVC's rows (they
+# PHI Media's threads for work that splits: the AV1 decoder's tiles, loop filter and motion field, and H.264's and HEVC's rows (they
 # ask through its run_jobs hook, as a library starts no threads of its own).
 #
 #   call Pool.Start: 12;                        # once: twelve threads, waiting
@@ -112,6 +112,11 @@ phi.Pool:Library
 	# the AV1 decoder's run_jobs
 	[Av1: ptr<u8> ctx: 0; int n: 0;]
 		call Run: addr MdAv1Dec.Job ctx n;
+	[end]
+
+	# the H.264 decoder's
+	[H264: ptr<u8> ctx: 0; int n: 0;]
+		call Run: addr MdH264.Job ctx n;
 	[end]
 
 	# and the HEVC decoder's, with what a thread of its does while it waits for another

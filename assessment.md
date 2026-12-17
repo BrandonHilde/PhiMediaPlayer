@@ -258,6 +258,18 @@ about PHI.
    - A one-line `if` can't `throw`.
    - Indexing a `ptr<u8>` gives a `u8`, which still prints as a number when appended to a `str`.
 
+### Since then (2026-12-16): `vec` in HEVC and H.264
+- **`vec<T>` is very good where it can be used.** The machine code for the six-tap filter is close to what one would
+  write by hand, and loops written with it were several times faster. Point 1 above has a workable answer: the library
+  calls its busiest loops through method values, and a 64-bit program opts in to a separate `vec` file.
+- **Bug: a method that returns a `vec` can't say so in its header.** `[Six: int a: 0; : vec<u8>]` with `[end: o]` (o a
+  `vec<u8>`) fails with "the returned value is an int, and this is a vec<u8>". Leaving the type out, `[Six: int a: 0;]`,
+  compiles and works. (PHI 1.2.0, linux64.)
+- **No way to move lanes about.** Transposing a block has to be built from `Widen`, `WidenHigh`, `<<` and `|`, four
+  instructions where the CPU has one. **Suggestion:** `(a.Interleave: b)` and `(a.InterleaveHigh: b)`.
+- **A small packed layout beat cleverness.** Copying motion vectors as one `u64` rather than as four `int`s took more off
+  H.264's reading than rewriting its arithmetic decoder did.
+
 ### Approaches that worked well, for future PHI projects
 - **Port a precise specification mechanically.** A ~900-line Python translator turned the AV1
   specification's syntax tables (C-like pseudocode) into PHI, about 4,000 lines. Bugs in the
