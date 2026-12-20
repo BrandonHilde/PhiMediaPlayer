@@ -14,6 +14,7 @@ use user.threads;
 phi.Pool:Library
 {
 	lock jobs_lock;
+	lock start_lock;
 	method<ptr<u8> int> job_fn: 0;
 	ptr<u8> job_ctx: 0;
 	int job_total: 0;
@@ -21,13 +22,16 @@ phi.Pool:Library
 	int job_done: 0;
 	int threads: 0;
 
+	# (the picture reader's thread starts it too, the first time it meets an AVIF or HEIC)
 	[Start: int n: 0;]
-		while threads < n
-			int t: (Threads.Start: addr Thread threads StackSize.HUGE);
-			if t < 0
-				break;
+		locked start_lock
+			while threads < n
+				int t: (Threads.Start: addr Thread threads StackSize.HUGE);
+				if t < 0
+					break;
+				;;
+				threads++;
 			;;
-			threads++;
 		;;
 	[end]
 

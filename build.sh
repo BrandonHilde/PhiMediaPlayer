@@ -7,13 +7,12 @@
 # PHI Media uses six libraries of the PHI Code Library: medialib (reading and decoding video and
 # sound), imagelib (pictures), svglib (drawings), fontlib and corelib (text), and vectorlib (icons). They come from the folder PHI_CODE_LIBRARY
 # names, or from a copy cloned into .deps/ the first time (its branch PHI_CODE_LIBRARY_BRANCH, by
-# default formats: the newer decoders are there until they're in main), and are copied into src/
-# beside the program each build, so they're compiled with it.
+# default main, which is PHI 1.2.1's), and are copied into src/ beside the program each build, so
+# they're compiled with it.
 #
-# Why from source and not as .philib files: with phi 1.2, a 64-bit Linux program that calls C
-# (SDL3 and Vulkan here) doesn't catch errors a compiled library throws and catches inside itself:
-# medialib reports a file it can't read that way, and the program stops instead. Compiled from
-# source, it's caught as it should be (see README.md).
+# (From source and not as .philib files because of a phi 1.2 bug, fixed in 1.2.1: a 64-bit Linux
+# program that calls C didn't catch errors a compiled library threw and caught inside itself. See
+# README.md.)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +23,7 @@ export NASMENV="${NASMENV:--O1}"
 library="${PHI_CODE_LIBRARY:-$here/.deps/PHI-Code-Library}"
 if [ ! -d "$library/libs" ]; then
 	echo "== getting the PHI Code Library into $library"
-	git clone --depth 1 --branch "${PHI_CODE_LIBRARY_BRANCH:-formats}" https://github.com/BrandonHilde/PHI-Code-Library "$library"
+	git clone --depth 1 --branch "${PHI_CODE_LIBRARY_BRANCH:-main}" https://github.com/BrandonHilde/PHI-Code-Library "$library"
 fi
 
 # each library's main file and its folder of modules, beside the program (where their `use` lines

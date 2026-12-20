@@ -16,7 +16,7 @@ A folder's gallery:
 
 ## Building and running
 
-You need PHI 1.2 (`phi` on your `PATH`, or `PHI_EXE`), NASM, SDL3 (`libSDL3.so.0`, from your
+You need PHI 1.2.1 (`phi` on your `PATH`, or `PHI_EXE`), NASM, SDL3 (`libSDL3.so.0`, from your
 distribution's packages), a Vulkan driver, and git for the first build.
 
 ```
@@ -26,9 +26,9 @@ build/phimedia/phimedia song.mp3
 ```
 
 The build takes the six libraries it uses (`medialib`, `imagelib`, `svglib`, `fontlib`, `corelib`, `vectorlib`) from the
-PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `formats` branch,
-where the newer decoders are until they're in `main`: `PHI_CODE_LIBRARY_BRANCH` names
-another), or from the folder `PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
+PHI Code Library in `.deps/PHI-Code-Library` (cloned there if it's missing, from its `main` branch, which
+has been PHI 1.2.1's since its release: `PHI_CODE_LIBRARY_BRANCH` names another), or from the folder
+`PHI_CODE_LIBRARY` names. `git -C .deps/PHI-Code-Library pull`
 updates it.
 
 Text is drawn in the first of these fonts that's installed: Noto Sans, Adwaita Sans, Liberation
@@ -206,33 +206,15 @@ VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 6 ms a 
 - Built and tested for 64-bit Linux. The PHI code has nothing Linux-only in it, and SDL3 and Vulkan
   are on Windows too (and on macOS through MoltenVK), but it hasn't been built for those.
 
-## A PHI 1.2 bug this works round
+## A PHI 1.2 bug, fixed in 1.2.1
 
-In a 64-bit Linux program that calls C libraries (here SDL3 and Vulkan), an error a **compiled**
-library (`.philib`) throws and catches inside itself isn't caught: the program stops. medialib reports
-a file it can't read that way (`MdMedia.Open` throws from `OpenInner` and catches it), so a bad file
-ended the player. Compiled from source the same code is caught as it should be, which is why
-`build.sh` copies the libraries' sources beside the program rather than using `.philib` files. To see
-it:
-
-```phi
-use vendor.sdl3;
-use medialib;
-
-phi.T:Program
-{
-	call MediaLib.Start;
-	log 'SDL ticks ' (SDL.GetTicks) '\n';           # any call into C
-	u8 junk[64];
-	ptr<MdMedia> m: (MdMedia.Open: addr junk 64);   # with medialib.philib: the program stops here
-	log 'open gave ' (m as u64) ': ' MdMedia.error '\n';
-	exit 0;
-}
-```
-
-Built with `--target linux64` beside `medialib.philib` it stops with `PHI: not a media file I know on
-line 412 in media.phi`; beside `medialib.phi` and its folder it prints `open gave 0: not a media file
-I know`.
+With PHI 1.2, in a 64-bit Linux program that calls C libraries (here SDL3 and Vulkan), an error a
+**compiled** library (`.philib`) threw and caught inside itself wasn't caught: the program stopped.
+medialib reports a file it can't read that way (`MdMedia.Open` throws from `OpenInner` and catches it),
+so a bad file ended the player. The library's code used the wrong register for its thread's block when
+the program around it calls C. PHI 1.2.1 fixed it, and its own tests now include a compiled library that
+throws and catches in a program that calls C. `build.sh` still copies the libraries' sources beside the
+program, as it did to work round the bug: that's how the player is built and tested.
 
 ## Licences
 

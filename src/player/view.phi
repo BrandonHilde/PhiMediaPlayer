@@ -74,6 +74,8 @@ phi.View:Library
 	int ahead_w[12];
 	int ahead_h[12];
 	int ahead_thread: -1;
+	lock ahead_lock;
+	ImgReader reader;                   # the read-ahead thread's (Img's own error is everyone's)
 	int way: 1;                         # which way the folder's being gone through
 
 	# how it's shown
@@ -189,51 +191,69 @@ phi.View:Library
 
 	# ---------------------------------------------------------------- reading, perhaps ahead
 
-	# ahead_path read and decoded, and what drawing it small needs
+	# ahead_path read and decoded, and what drawing it small needs. It runs on a thread of its own, so
+	# it works in its own variables and hands them over at the end, under ahead_lock (the levels are
+	# array elements, each written by this thread only); the rest of the program looks at them only
+	# after Settle has waited for it
 	[Load]
 		u64 began: (SDL.GetTicks);
-		ahead_error is '';
-		ahead_done is true;
+		str err: '';
+		ptr<u8> bytes_: 0;
+		u32 n: 0;
+		ptr<ImgAnimation> a_: 0;
+		bln clear: false;
 		i64 size: (OS.FileSize: ahead_path);
 		if size <= 0 or size > 2000000000
-			ahead_error is 'it can't be read';
-			return;
+			err is 'it can't be read';
 		;;
-		ahead_bytes is new u8[size as int];
-		if ahead_bytes is 0
-			ahead_error is 'not enough memory';
-			return;
-		;;
-		int got: (OS.ReadFile: ahead_path ahead_bytes size as int);
-		if got <= 0
-			ahead_error is 'it can't be read';
-			return;
-		;;
-		ahead_n is got as u32;
-		int kind: (Img.Format: ahead_bytes ahead_n);
-		if kind is Img.AVIF or kind is Img.HEIC
-			call Pool.Start: 14;
-		;;
-		ahead_a is (Img.OpenAnimation: ahead_bytes ahead_n);
-		if ahead_a is 0
-			ahead_error is Img.error;
-			return;
-		;;
-		ahead_level:0 is ahead_a.frame.pixels;
-		ahead_w:0 is ahead_a.w;
-		ahead_h:0 is ahead_a.h;
-		ahead_clear is (Clear: ahead_level:0 ahead_a.w * ahead_a.h);
-		int i: 0;
-		while i + 1 < LEVELS and ahead_w:i * ahead_h:i > 4000000
-			ahead_level:(i + 1) is (Halved: ahead_level:i ahead_w:i ahead_h:i);
-			if ahead_level:(i + 1) is 0
-				break;
+		if err.len is 0
+			bytes_ is new u8[size as int];
+			if bytes_ is 0
+				err is 'not enough memory';
 			;;
-			ahead_w:(i + 1) is (ahead_w:i + 1) / 2;
-			ahead_h:(i + 1) is (ahead_h:i + 1) / 2;
-			i++;
 		;;
-		ahead_took is (SDL.GetTicks) - began;
+		if err.len is 0
+			int got: (OS.ReadFile: ahead_path bytes_ size as int);
+			if got <= 0
+				err is 'it can't be read';
+			;;
+			n is got as u32;
+		;;
+		if err.len is 0
+			int kind: (Img.Format: bytes_ n);
+			if kind is Img.AVIF or kind is Img.HEIC
+				call Pool.Start: 14;
+			;;
+			a_ is (reader.OpenAnimation: bytes_ n);
+			if a_ is 0
+				err is reader.error;
+			;;
+		;;
+		if a_ is not 0
+			ahead_level:0 is a_.frame.pixels;
+			ahead_w:0 is a_.w;
+			ahead_h:0 is a_.h;
+			clear is (Clear: ahead_level:0 a_.w * a_.h);
+			int i: 0;
+			while i + 1 < LEVELS and ahead_w:i * ahead_h:i > 4000000
+				ahead_level:(i + 1) is (Halved: ahead_level:i ahead_w:i ahead_h:i);
+				if ahead_level:(i + 1) is 0
+					break;
+				;;
+				ahead_w:(i + 1) is (ahead_w:i + 1) / 2;
+				ahead_h:(i + 1) is (ahead_h:i + 1) / 2;
+				i++;
+			;;
+		;;
+		locked ahead_lock
+			ahead_error is err;
+			ahead_bytes is bytes_;
+			ahead_n is n;
+			ahead_a is a_;
+			ahead_clear is clear;
+			ahead_took is (SDL.GetTicks) - began;
+			ahead_done is true;
+		;;
 	[end]
 
 	[LoadThread: int id: 0;]
