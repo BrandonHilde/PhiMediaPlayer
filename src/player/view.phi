@@ -98,6 +98,10 @@ phi.View:Library
 		# (48 megapixel phones, and then some; DEFAULT_MAX_PIXELS is for web pages)
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
+		# (and AVIFs and HEICs that move, a picture at a time, as imagelib's animations)
+		Img.avif_open is addr MdAvif.ImgOpen;
+		Img.avif_next is addr MdAvif.ImgNext;
+		Img.avif_close is addr MdAvif.ImgClose;
 		MdAvif.run_jobs is addr Pool.Av1;
 		MdAvif.hevc_jobs is addr Pool.Hevc;
 		MdAvif.hevc_idle is addr Pool.Rest;
@@ -348,7 +352,7 @@ phi.View:Library
 		ahead_done is false;
 		w is a.w;
 		h is a.h;
-		moving is a.gif is not 0 or a.frames is not 0;
+		moving is a.gif is not 0 or a.frames is not 0 or a.outside is not 0;
 		playing is moving;
 		plays is 0;
 		due_ms is (SDL.GetTicks) + (Delay);

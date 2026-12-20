@@ -63,6 +63,10 @@ phi.Thumbs:Library
 		call MediaLib.Start;
 		Img.max_pixels is 250 * 1000 * 1000;
 		Img.avif is addr MdAvif.ForImg;
+		# (and AVIFs and HEICs that move, a picture at a time, as imagelib's animations)
+		Img.avif_open is addr MdAvif.ImgOpen;
+		Img.avif_next is addr MdAvif.ImgNext;
+		Img.avif_close is addr MdAvif.ImgClose;
 		call MdHevcVec.Use;
 		call MdH264Vec.Use;
 		call MdAv1Vec.Use;

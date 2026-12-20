@@ -57,14 +57,14 @@ Whatever `medialib` reads:
 | One stream by itself | H.264, HEVC, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
 
-And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF, HEIC (phones' photographs), TIFF (a
+And whatever `imagelib` reads: JPEG, PNG, GIF, WebP (the last three's animations too), AVIF and HEIC (phones' photographs, and image sequences that move), TIFF (a
 scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM), and SVG drawings (SVGZ too). A print's CMYK JPEG is shown in RGB. A photograph with an orientation is shown the right way up.
 
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
 Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, DTS, 10-bit, 4:2:2 and interlaced
-H.264. Of pictures: JPEG XL, and AVIFs and HEICs that move (their still picture shows). Color profiles
+H.264. Of pictures: JPEG XL, and the alpha of an AVIF that moves (it moves without it). Color profiles
 and HDR's curves aren't applied to pictures.
 
 HDR video (PQ or HLG, like YouTube's HDR versions) is tone mapped for an SDR display (below).
