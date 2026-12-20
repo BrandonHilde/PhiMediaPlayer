@@ -49,10 +49,11 @@ Whatever `medialib` reads:
 
 | Container | Video | Sound |
 |---|---|---|
-| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), HEVC (H.265: Main, Main 10 and more, HDR too), AV1 (Main profile, 8- and 10-bit), MPEG-2, MPEG-1 | AAC, MP3, Opus, ALAC, FLAC, AC-3, E-AC-3, PCM |
-| Matroska (MKV, WebM) | H.264, HEVC, AV1, VP8, MPEG-2, MPEG-1 | Vorbis, Opus, AAC, MP3, MP2, FLAC, ALAC, AC-3, E-AC-3, PCM |
+| MP4, M4A, MOV | H.264 (High profile and below, 8-bit 4:2:0), HEVC (H.265: Main, Main 10 and more, HDR too), AV1 (Main profile, 8- and 10-bit), VP9 (profiles 0 and 2: 8, 10 and 12-bit), MPEG-2, MPEG-1 | AAC, MP3, Opus, ALAC, FLAC, AC-3, E-AC-3, PCM |
+| Matroska (MKV, WebM) | H.264, HEVC, AV1, VP9, VP8, MPEG-2, MPEG-1 | Vorbis, Opus, AAC, MP3, MP2, FLAC, ALAC, AC-3, E-AC-3, PCM |
 | MPEG transport stream (TS, M2TS) and program stream (MPG, VOB) | MPEG-2, MPEG-1, H.264, HEVC | MP2, AC-3, E-AC-3, AAC |
-| AVI | H.264, HEVC, MPEG-2, MPEG-1, VP8 | MP3, MP2, AC-3, AAC, PCM |
+| AVI | H.264, HEVC, MPEG-2, MPEG-1, VP9, VP8 | MP3, MP2, AC-3, AAC, PCM |
+| IVF (libvpx's and libaom's) | VP9, VP8, AV1 | |
 | Ogg | | Vorbis, Opus, FLAC |
 | One stream by itself | H.264, HEVC, MPEG-2, MPEG-1 | MP3, MP2, MP1, AAC, AC-3, E-AC-3, FLAC |
 | WAV | | PCM (8 to 32 bits, float, A-law, µ-law) |
@@ -63,7 +64,7 @@ scanner's fax codes too), BMP, ICO, TGA, QOI and PNM (PPM, PGM, PBM, PAM), and S
 AAC is Low Complexity and HE-AAC, versions 1 and 2. Sound of more than two channels is mixed to two.
 Interlaced MPEG-2 is shown as whole frames, so what moves fast has comb lines.
 
-Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), VP9, DTS, 10-bit, 4:2:2 and interlaced
+Not yet (in medialib): MPEG-4 Part 2 (DivX, Xvid), DTS, VP9's 4:4:4 and 4:2:2 profiles, 10-bit, 4:2:2 and interlaced
 H.264. Of pictures: JPEG XL, and the alpha of an AVIF that moves (it moves without it). Color profiles
 and HDR's curves aren't applied to pictures.
 

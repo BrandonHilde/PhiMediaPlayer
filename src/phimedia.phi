@@ -191,7 +191,7 @@ phi.PhiMedia:Program
 	call View.Start;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
 	filters:0.name is 'Video, sound and pictures';
-	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;heic;heif;hif;svg;svgz;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;hevc;h265;265;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
+	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;heic;heif;hif;svg;svgz;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;hevc;h265;265;ivf;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 

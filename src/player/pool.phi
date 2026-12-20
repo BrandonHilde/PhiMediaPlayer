@@ -123,6 +123,11 @@ phi.Pool:Library
 		call Run: addr MdH264.Job ctx n;
 	[end]
 
+	# the VP9 decoder's (its tiles and loop filter)
+	[Vp9: ptr<u8> ctx: 0; int n: 0;]
+		call Run: addr MdVp9Dec.Job ctx n;
+	[end]
+
 	# and the HEVC decoder's, with what a thread of its does while it waits for another
 	[Hevc: ptr<u8> ctx: 0; int n: 0;]
 		call Run: addr MdHevcDec.Job ctx n;

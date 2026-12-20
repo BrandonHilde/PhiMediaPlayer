@@ -126,7 +126,7 @@ phi.Gallery:Library
 		while int i: dot + 1; i < n; i++;
 			ending++ (View.Small: file:i) as u8 as chr;
 		;;
-		str videos: 'mp4' 'm4v' 'mov' 'webm' 'mkv' 'avi' 'ts' 'm2ts' 'mts' 'mpg' 'mpeg' 'vob' 'm2v' 'm1v' 'h264' '264' 'hevc' 'h265' '265' '3gp';
+		str videos: 'mp4' 'm4v' 'mov' 'webm' 'mkv' 'avi' 'ts' 'm2ts' 'mts' 'mpg' 'mpeg' 'vob' 'm2v' 'm1v' 'h264' '264' 'hevc' 'h265' '265' '3gp' 'ivf';
 		while int i: 0; i < videos.len; i++;
 			if ending is videos:i return Thumbs.VIDEO;
 		;;

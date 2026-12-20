@@ -16,6 +16,7 @@ use medialib;
 use medialib.hevcvec;
 use medialib.h264vec;
 use medialib.av1vec;
+use medialib.vp9vec;
 use memory.mem;
 use user.threads;
 use player.gpu;
@@ -151,6 +152,12 @@ phi.Play:Library
 				call Pool.Start: 14;
 				call MdAv1Vec.Use;
 				video.av1.run_jobs is addr Pool.Av1;
+			;;
+			if video is not 0 and video.vp9 is not 0
+				call Pool.Start: 14;
+				call MdVp9Vec.Use;
+				video.vp9.run_jobs is addr Pool.Vp9;
+				video.vp9.idle is addr Pool.Rest;
 			;;
 			if video is not 0 and video.h264 is not 0
 				call Pool.Start: 14;
