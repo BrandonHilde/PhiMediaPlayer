@@ -107,12 +107,13 @@ phi.Thumbs:Library
 	# the file's thumbnail, into made
 	[Make: ptr<u8> path: 0; int kind: 0; : bln]
 		i64 long_: (OS.FileSize: path);
-		if long_ <= 0 or long_ > 2000000000 return false;
+		# (a picture is read as far as 2 GB; a video's of any size)
+		if long_ <= 0 or (kind is not VIDEO and long_ > 2000000000) return false;
 		size is long_ as u64;
 		# (mapped, not read: of a film of gigabytes, only what's looked at comes off the disk)
 		int fd: (ThumbC.open: path 0);
 		if fd < 0 return false;
-		bytes is (ThumbC.mmap: 0 size 3 2 fd 0);        # (to read and write, and what's written kept here)
+		bytes is (ThumbC.mmap: 0 size 3 0x4002 fd 0);   # (to read and write, what's written kept here, none set aside first)
 		int closed: (ThumbC.close: fd);
 		if bytes as i64 is -1
 			bytes is 0;
@@ -143,7 +144,12 @@ phi.Thumbs:Library
 	# A picture from a tenth of the way in, where a film has usually begun; or, if that's all but black, from
 	# further on, or the brightest of them.
 	[OfVideo: : bln]
-		ptr<MdMedia> m: (MdMedia.Open: bytes size as u32);
+		# (a big Matroska file is read only as far as the pictures wanted: ReadTo)
+		usz first: size as usz;
+		if size > (512 << 20)
+			first is (64 << 20) as usz;
+		;;
+		ptr<MdMedia> m: (MdMedia.OpenStart: bytes size as usz first);
 		if m is 0 return false;
 		if not m.has_video or m.vcount is 0
 			call MdMedia.Close: m;
@@ -156,6 +162,10 @@ phi.Thumbs:Library
 				if p.us > last
 					last is p.us;
 				;;
+			;;
+			if m.read_to > 0 and (m.read_to as u64) < size
+				# (a guess, by how far into the bytes they go)
+				last is ((last as f64) * (size as f64) / (m.read_to as f64)) as i64;
 			;;
 		;;
 		length_ms is last / 1000;
@@ -192,6 +202,16 @@ phi.Thumbs:Library
 
 	# the first picture from the last key frame at or before a time, into made
 	[PictureAt: ptr<MdMedia> m: 0; ptr<MdVideo> video: 0; i64 us: 0; : bln]
+		# (read on until there are packets a little past it)
+		while (m.read_to as u64) < size
+			if m.vcount > 0
+				ptr<MdPacket> last: m.vpackets + (m.vcount - 1) * sizeof MdPacket;
+				if last.us > us + 2000000
+					break;
+				;;
+			;;
+			bln more: (MdMedia.More: m m.read_to + (256 << 20) as usz);
+		;;
 		u32 k: 0;
 		while u32 i: 0; i < m.vcount; i++;
 			ptr<MdPacket> p: m.vpackets + i * sizeof MdPacket;

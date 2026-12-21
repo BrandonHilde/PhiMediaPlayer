@@ -159,6 +159,14 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   packets in order and copies each picture's planes into one of six slots, a few ahead of the
   clock. A sound thread keeps about 300 ms of decoded sound queued in an SDL3 audio stream, so
   nothing the window does (a compositor holding it back, a dialog) can starve the sound.
+- **Files of any size.** A file is mapped (`mmap`), not read in, so what's played comes off the disk as it's
+  played and a film of tens of gigabytes takes no more memory than what's been looked at lately. MP4's movie box
+  says where every frame is, so an MP4 of any size opens at once. A Matroska file bigger than 512 MB is opened as far
+  as its first 64 MB and plays at once; the rest is read a step at a time as it plays (`MdMedia.More`, from
+  `Play.Advance`), each step only what the disk has brought in already, a fourth thread asking for it ahead
+  (`MADV_WILLNEED`, 4 MB at a time). A seek further than it's read waits there, paused, until it is. A 5.7 GB MKV
+  opens in about 0.15 s from a cold cache, where reading its packets' places all through it took 8 s; an MP4 the same
+  size, in 0.08 s.
 - **The clock** follows the sound: where the sound sent to SDL ends, less what's still queued and what
   the device holds. It runs on the wall clock and is steered gently towards that, because the device
   takes sound in blocks and the raw value moves in steps of tens of milliseconds. Each frame shows the
@@ -203,7 +211,10 @@ VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 6 ms a 
 
 ## Limits
 
-- A file is read into memory whole, so files of up to 2 GB.
+- Files of any size open (tested past 5 GB: MP4, MKV, AVI with OpenDML). An AVI's packets are found by reading
+  it all through first, which for a file of gigabytes takes a few seconds from the disk. MPEG transport and program
+  streams (.ts, .m2ts, .vob) have their streams put together in memory, so those of more than about 2 GB won't open
+  yet; other kinds (MP3, FLAC, WAV, Ogg) are read as far as 4 GB.
 - Seeking decodes from the key frame before the place sought; a stream with key frames far apart
   (some encoders make one every 10 s) takes a moment to seek.
 - One file at a time: no playlists or subtitles yet.

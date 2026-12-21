@@ -21,6 +21,14 @@ use memory.mem;
 use user.threads;
 use player.gpu;
 use player.pool;
+use 'libc.so.6' as PlayC;
+
+PlayC.open: ptr<u8> path int flags: int;
+PlayC.mmap: ptr<u8> place u64 size int protection int flags int fd i64 offset: ptr<u8>;
+PlayC.munmap: ptr<u8> place u64 size: int;
+PlayC.madvise: ptr<u8> place u64 size int advice: int;
+PlayC.mincore: ptr<u8> place u64 size ptr<u8> pages: int;
+PlayC.close: int fd: int;
 
 phi.Play:Library
 {
@@ -36,8 +44,32 @@ phi.Play:Library
 	str error: '';
 	str about: '';                      # what's in it, in words
 	str skipped: '';                    # tracks medialib can't decode yet ('AV1 video and Opus sound')
-	ptr<u8> bytes: 0;
+	ptr<u8> bytes: 0;                   # the file, mapped
+	u64 mapped: 0;                      # and its length
+	u64 took_ms: 0;                     # how long the last Open took
 	ptr<MdMedia> m: 0;
+	# A big Matroska file is opened in steps (MdMedia.OpenStart): its start, so it plays at once, then the
+	# rest a step at a time as it plays (Advance, from Update), each step what the disk has brought in
+	# already: a thread of its own (FetchLoop) asks for it ahead (MADV_WILLNEED, which waits while it's
+	# read), so nothing else waits for the disk. An MP4's movie box says where everything is, and is read
+	# at once; the others are read whole.
+	const u64 BIG: 512 << 20;           # a file bigger than this is opened in steps
+	const u64 FIRST_STEP: 64 << 20;
+	const u64 WINDOW: 64 << 20;         # how far ahead the disk's asked for, and the most a step reads
+	const u64 PAGE: 4096;
+	bln growing: false;                 # (written under both locks: the threads look at it)
+	lock fetch_lock;                    # what FetchLoop shares
+	int fetch_thread: -1;
+	bln fetch_quit: false;
+	ptr<u8> fetch_bytes: 0;             # (the mapping, and how far into it to ask for)
+	u64 fetch_want: 0;
+	u64 fetched_to: 0;                  # how far it's been asked for
+	i64 known_us: 0;                    # how far its packets go, so far
+	u32 known_v: 0;                     # (those it's been worked out from)
+	i64 said_us: -1;                    # how long its header says it is, or -1
+	i64 pending_seek: -1;               # a seek further than it's read yet: done when it is
+	bln pending_play: false;
+	u8 resident[16384];                 # (mincore's answer for a WINDOW: a byte a page)
 	bln loaded: false;
 	bln has_audio: false;
 	bln has_video: false;
@@ -107,6 +139,12 @@ phi.Play:Library
 	# ---------------------------------------------------------------- opening and closing
 
 	[Open: ptr<u8> file: 0; : bln]
+		u64 began: (SDL.GetTicks);
+		bln ok: (OpenFile: file);
+		took_ms is (SDL.GetTicks) - began;
+	[end: ok]
+
+	[OpenFile: ptr<u8> file: 0; : bln]
 		call Close;
 		error is '';
 		path is file;
@@ -120,25 +158,31 @@ phi.Play:Library
 			error is name ' is empty';
 			return false;
 		;;
-		if size > 2000000000
-			error is name ' is too big (PHI Media reads files of up to 2 GB)';
+		# Mapped, not read: what's played comes off the disk as it's played, so a film of many gigabytes
+		# opens without waiting for all of it, and takes no more memory than what's been looked at lately
+		# (the system lets that go when it needs it). Private and writable as medialib had it in memory:
+		# what's written stays here (MAP_NORESERVE: and none of it's set aside for that first).
+		int fd: (PlayC.open: file 0);
+		if fd < 0
+			error is 'Can't open ' name;
 			return false;
 		;;
-		bytes is new u8[size as int];
-		if bytes is 0
-			error is 'Not enough memory for ' name;
-			return false;
-		;;
-		int got: (OS.ReadFile: path bytes size as int);
-		if got <= 0
+		mapped is size as u64;
+		bytes is (PlayC.mmap: 0 mapped 3 0x4002 fd 0);
+		int closed: (PlayC.close: fd);
+		if bytes as i64 is -1
+			bytes is 0;
 			error is 'Can't read ' name;
-			call Close;
 			return false;
 		;;
-		m is (MdMedia.Open: bytes got as u32);
+		usz first: mapped as usz;
+		if mapped > BIG
+			first is FIRST_STEP as usz;
+		;;
+		m is (MdMedia.OpenStart: bytes mapped as usz first);
 		if m is 0
 			error is name ': ' MdMedia.error;
-			call Unsupported: bytes got as u32 true true;
+			call Unsupported: bytes mapped as usz true true;
 			call Close;
 			return false;
 		;;
@@ -181,7 +225,7 @@ phi.Play:Library
 			if video_error.len > 0
 				error++ ' (' video_error ')';
 			;;
-			call Unsupported: bytes got as u32 true true;
+			call Unsupported: bytes mapped as usz true true;
 			call Close;
 			return false;
 		;;
@@ -193,16 +237,22 @@ phi.Play:Library
 			width is m.height;
 			height is m.width;
 		;;
-		duration_us is m.duration_us;
-		if duration_us <= 0
-			duration_us is (LastTime);
+		growing is (m.read_to as u64) < mapped;
+		said_us is -1;
+		if growing
+			call Reached;
+			if m.duration_us > known_us + 1000000
+				# (more than its packets so far come to: what its header says, Matroska's Info)
+				said_us is m.duration_us;
+			;;
 		;;
+		call Lengthen;
 		call Describe;
 		# a track passed over for its codec (sound plays, its VP9 video doesn't): say so
 		if not has_video or not has_audio
 			str had: error;
 			error is '';
-			call Unsupported: bytes got as u32 not has_video not has_audio;
+			call Unsupported: bytes mapped as usz not has_video not has_audio;
 			if error.len > 0
 				about++ '  ·  ' skipped ' not supported';
 			;;
@@ -232,6 +282,18 @@ phi.Play:Library
 		anchor_us is 0;
 		anchor_ns is (SDL.GetTicksNS);
 		last_clock is 0;
+		if growing
+			locked fetch_lock
+				fetch_quit is false;
+				fetch_bytes is bytes;
+				fetched_to is m.read_to as u64;
+				fetch_want is fetched_to + 2 * WINDOW;
+				if fetch_want > mapped
+					fetch_want is mapped;
+				;;
+			;;
+			fetch_thread is (Threads.Start: addr FetchLoop 0 StackSize.SMALL);
+		;;
 		if has_audio
 			call Pump;
 			audio_quit is false;
@@ -270,6 +332,13 @@ phi.Play:Library
 	[end]
 
 	[Close]
+		if fetch_thread >= 0
+			locked fetch_lock
+				fetch_quit is true;
+			;;
+			call Threads.Wait: fetch_thread;
+			fetch_thread is -1;
+		;;
 		if audio_thread >= 0
 			locked audio_lock
 				audio_quit is true;
@@ -299,9 +368,15 @@ phi.Play:Library
 			m is 0;
 		;;
 		if bytes is not 0
-			free bytes;
+			int unmapped: (PlayC.munmap: bytes mapped);
 			bytes is 0;
+			mapped is 0;
 		;;
+		growing is false;
+		pending_seek is -1;
+		pending_play is false;
+		known_us is 0;
+		known_v is 0;
 		while int i: 0; i < SLOTS; i++;
 			ptr<u32> px: slot_pixels:i;
 			if px is not 0
@@ -321,6 +396,122 @@ phi.Play:Library
 		frames_shown is 0;
 		duration_us is 0;
 		video_error is '';
+	[end]
+
+	# how long it is: the file's own say, or while it's read in steps, its header's or a guess by how far
+	# into the bytes its packets go
+	[Lengthen]
+		if growing
+			if said_us > 0
+				duration_us is said_us;
+				return;
+			;;
+			duration_us is known_us;
+			if m.read_to > 0
+				duration_us is ((known_us as f64) * (mapped as f64) / (m.read_to as f64)) as i64;
+			;;
+			return;
+		;;
+		duration_us is m.duration_us;
+		if duration_us <= 0
+			duration_us is (LastTime);
+		;;
+	[end]
+
+	# how far its packets go, so far (known_us): the pictures' since last time, and the sound's last
+	[Reached]
+		while known_v < m.vcount
+			ptr<MdPacket> p: m.vpackets + known_v * sizeof MdPacket;
+			if p.us > known_us
+				known_us is p.us;
+			;;
+			known_v++;
+		;;
+		if m.packet_count > 0
+			ptr<MdPacket> a: m.packets + (m.packet_count - 1) * sizeof MdPacket;
+			if a.us + m.a_start_us > known_us
+				known_us is a.us + m.a_start_us;
+			;;
+		;;
+	[end]
+
+	# A step of reading a file opened in steps (from Update, each frame): the disk asked for what's next
+	# (a WINDOW ahead), and what of it it's brought in already read (MdMedia.More), with the threads held.
+	# What's past that isn't touched, so this never waits for the disk (but for a cluster bigger than
+	# what's come in, as the first of a step).
+	[Advance]
+		if not growing return;
+		u64 at_: m.read_to as u64;
+		locked fetch_lock
+			fetch_want is at_ + 2 * WINDOW;
+			if fetch_want > mapped
+				fetch_want is mapped;
+			;;
+		;;
+		# (how much from at_ on is in memory: mincore's lowest bit, a page at a time)
+		u64 page_at: at_ - at_ % PAGE;
+		u64 span: WINDOW;
+		if span > mapped - page_at
+			span is mapped - page_at;
+		;;
+		int pages: ((span + PAGE - 1) / PAGE) as int;
+		if (PlayC.mincore: (MdMedia.Past: bytes page_at as usz) span addr resident) is not 0
+			return;
+		;;
+		int in_: 0;
+		while in_ < pages and (resident:in_ & 1) is not 0
+			in_++;
+		;;
+		u64 upto: page_at + (in_ as u64) * PAGE;
+		if upto > mapped
+			upto is mapped;
+		;;
+		# (not until a little's come in, or all there is: a step's first cluster is read even if it goes
+		# further, and it shouldn't have to wait for much of it)
+		if upto - at_ < (8 << 20) and upto < mapped return;
+		locked audio_lock
+			locked frames_lock
+				bln more: (MdMedia.More: m upto as usz);
+				call Reached;
+				if not more
+					growing is false;
+				;;
+			;;
+		;;
+		call Lengthen;
+	[end]
+
+	# The disk asked for what Advance wants (MADV_WILLNEED, 4 MB at a time: a call reads no more here, and
+	# waits while it does), until Close.
+	[FetchLoop: int unused: 0;]
+		while true
+			bln stop: false;
+			ptr<u8> base: 0;
+			u64 want: 0;
+			u64 from: 0;
+			locked fetch_lock
+				stop is fetch_quit;
+				base is fetch_bytes;
+				want is fetch_want;
+				from is fetched_to;
+			;;
+			if stop
+				break;
+			;;
+			if from >= want
+				call OS.Sleep: 5;
+				continue;
+			;;
+			from is from - from % PAGE;
+			u64 to_: from + (4 << 20);
+			if to_ > want
+				to_ is want;
+			;;
+			int r: (PlayC.madvise: ((base as u64) + from) as ptr<u8> to_ - from 3);
+			locked fetch_lock
+				fetched_to is to_;
+			;;
+		;;
 	[end]
 
 	# The time of the last packet, for a file that doesn't say how long it is.
@@ -410,10 +601,15 @@ phi.Play:Library
 	# The file opened again taking every track, whatever its codec, to say which ones medialib
 	# can't decode yet (of the kinds asked about). If there are any, error says so, and skipped
 	# names them.
-	[Unsupported: ptr<u8> data: 0; u32 length: 0; bln video_too: true; bln sound_too: true;]
+	[Unsupported: ptr<u8> data: 0; usz length: 0; bln video_too: true; bln sound_too: true;]
 		skipped is '';
 		MdMedia.any_codec is true;
-		ptr<MdMedia> all: (MdMedia.Open: data length);
+		# (its tracks are all that's wanted: a big Matroska file's start says them)
+		usz first: length;
+		if length as u64 > BIG
+			first is FIRST_STEP as usz;
+		;;
+		ptr<MdMedia> all: (MdMedia.OpenStart: data length first);
 		MdMedia.any_codec is false;
 		if all is 0 return;
 		bln bad_video: video_too and all.has_video and not (MdMedia.Decodes: all.vcodec);
@@ -554,6 +750,10 @@ phi.Play:Library
 		locked audio_lock
 			while not audio_eof and (SDL.GetAudioStreamQueued: stream) < want
 				int n: (m.ReadAudio);
+				if n <= 0 and growing
+					# (it's not read that far yet: more's to come)
+					break;
+				;;
 				if n <= 0
 					audio_eof is true;
 					bln flushed: (SDL.FlushAudioStream: stream);
@@ -714,6 +914,29 @@ phi.Play:Library
 			us is duration_us;
 		;;
 		ended is false;
+		pending_seek is -1;
+		if growing and us > known_us
+			# not read that far yet: it waits there, paused, until it is (Update)
+			pending_seek is us;
+			pending_play is playing or pending_play;
+			if playing
+				call Pause;
+			;;
+			holding is false;
+			anchor_us is us;
+			anchor_ns is (SDL.GetTicksNS);
+			last_clock is us;
+			if has_video
+				locked frames_lock
+					seek_target is us;
+					seek_gen++;
+					video_eof is false;
+				;;
+				want_first is true;
+			;;
+			return;
+		;;
+		pending_play is false;
 		# with pictures, playing waits for the first one at the new place, so the two start together
 		if has_video and playing
 			call Pause;
@@ -745,6 +968,19 @@ phi.Play:Library
 	# Each frame: sound topped up, and the end noticed (where playing stops, or starts again).
 	[Update]
 		if not loaded return;
+		if growing
+			call Advance;
+		;;
+		if pending_seek >= 0 and (not growing or known_us >= pending_seek)
+			i64 to_: pending_seek;
+			bln go: pending_play;
+			pending_seek is -1;
+			pending_play is false;
+			if go
+				call Resume;
+			;;
+			call Seek: to_;
+		;;
 		if holding
 			# a seek past the last picture: there's none to wait for
 			bln none: false;
@@ -776,7 +1012,7 @@ phi.Play:Library
 		i64 t: (Clock);
 		# (past the end by a while: with sound, it leads and pictures still to come are dropped; with
 		# pictures alone, every one is shown, however late a slow decoder makes them)
-		bln past: duration_us > 0 and t > duration_us + 1500000 and (has_audio or not has_video);
+		bln past: duration_us > 0 and t > duration_us + 1500000 and (has_audio or not has_video) and not growing;
 		if (sound_done and video_done) or past
 			if looping
 				call Seek: 0;
@@ -1031,6 +1267,8 @@ phi.Play:Library
 							slot_state:i is FREE;
 						;;
 					;;
+					# (where decoding starts: m's lists can grow, so they're looked at under the lock)
+					k is (KeyBefore: target);
 				;;
 				while int i: 0; i < SLOTS; i++;
 					if slot < 0 and slot_state:i is FREE
@@ -1043,7 +1281,6 @@ phi.Play:Library
 			;;
 			if seek
 				call video.Reset;
-				k is (KeyBefore: target);
 				drop_before is target - 20000;
 				flushed is false;
 				at_end is false;
@@ -1053,10 +1290,28 @@ phi.Play:Library
 				continue;
 			;;
 			if not (video.Peek)
-				if k < m.vcount
-					ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+				# (the packet copied under the lock: m's list can grow, and move, meanwhile)
+				MdPacket packet;
+				bln have: false;
+				bln wait: false;
+				locked frames_lock
+					if k < m.vcount
+						ptr<MdPacket> p: m.vpackets + k * sizeof MdPacket;
+						call Mem.Copy: addr packet as ptr<u8> p as ptr<u8> sizeof MdPacket;
+						have is true;
+					;;
+					else
+						wait is growing;
+					;;
+				;;
+				if have
 					k++;
-					int r: (video.Decode: p);
+					int r: (video.Decode: addr packet);
+					continue;
+				;;
+				if wait
+					# (it's not read that far yet: more's to come)
+					call OS.Sleep: 5;
 					continue;
 				;;
 				if not flushed

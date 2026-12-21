@@ -297,7 +297,7 @@ phi.PhiMedia:Program
 
 	# Whether frames are to be drawn without waiting for something to happen.
 	[Busy: : bln]
-		if Play.playing or Play.holding or loading or dragging is not NOTHING or shot_ms > 0 return true;
+		if Play.playing or Play.holding or Play.growing or loading or dragging is not NOTHING or shot_ms > 0 return true;
 		if Gallery.shown and gallery_busy return true;
 		u64 now: (SDL.GetTicks);
 		if now < osd_until + 300 or now < flash_at + 700 or click_at is not 0 return true;
@@ -592,6 +592,9 @@ phi.PhiMedia:Program
 			bln titled: (SDL.SetWindowTitle: window title);
 			call Play.SetVolume: Play.volume;
 			moved_ms is (SDL.GetTicks);
+			if shot_ms > 0
+				log 'opened ' Play.name ' in ' Play.took_ms ' ms\n';
+			;;
 			if shot_seek >= 0
 				call Play.Seek: shot_seek;
 			;;
