@@ -156,7 +156,7 @@ phi.View:Library
 			;;
 			n++;
 		;;
-		if dot < 0 or n - dot > 5 return false;
+		if dot < 0 or n - dot > 6 return false;
 		str end_: '';
 		while int i: dot + 1; i < n; i++;
 			u8 c: file:i;

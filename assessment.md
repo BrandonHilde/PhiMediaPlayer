@@ -104,7 +104,7 @@ These were consistently excellent, and the best part of the experience:
 - **Likely cause:** the documentation says C-linked programs reach thread data through `gs` (`fs`
   being C's). Precompiled library code appears not to follow that.
 - **Workaround used:** compile the libraries from source (see `build.sh`).
-- **Reproduction:** about 10 lines; see `README.md`, "A PHI 1.2 bug this works round". It was
+- **Reproduction:** about 10 lines; see `README.md`, "A PHI 1.2 bug, fixed in 1.2.1". It was
   checked both ways (with `.philib`, then with the source).
 - **Suggestion:** fix the TLS access in library code for C-linked programs. Failing that, have the
   compiler refuse, or warn about, a `.philib` in a C-linked program.

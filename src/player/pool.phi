@@ -100,8 +100,13 @@ phi.Pool:Library
 				if idle < 2000
 					call OS.Yield;
 				;;
-				else
+				elif idle < 2500
 					call OS.Sleep: 1;
+				;;
+				else
+					# (nothing for half a second: it's paused, or decoded far enough ahead. Whoever has
+					# work next starts on it without waiting for these)
+					call OS.Sleep: 15;
 				;;
 				continue;
 			;;

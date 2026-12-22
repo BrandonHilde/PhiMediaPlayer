@@ -146,7 +146,7 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   23.976 frames a second needs 41.7.
   HEVC's and H.264's read one picture's bits on one thread while others make the picture before it, with the busiest
   loops eight samples at a time (PHI's `vec`): about 25 ms a picture at 4K (HEVC at 25 Mbit/s, H.264 at 35), so 4K at
-  30 pictures a second plays in real time, and at 60 it won't keep up. A phone's 12-megapixel HEIC opens in about 0.3 s.
+  30 pictures a second plays in real time, and at 60 some of its pictures are left out (below). A phone's 12-megapixel HEIC opens in about 0.3 s.
 - **Colour on the GPU.** A picture goes to the GPU as its three planes (Y, U and V textures, one byte a
   sample, or two for 10-bit AV1: R16) and a second pipeline's fragment shader makes it RGB with BT.709, BT.601 or BT.2020's matrix,
   in video or full range, as the stream says (`Play.SetColours`). A 4K picture is 12 MB this way, not 33.
@@ -163,15 +163,22 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
   played and a film of tens of gigabytes takes no more memory than what's been looked at lately. MP4's movie box
   says where every frame is, so an MP4 of any size opens at once. A Matroska file bigger than 512 MB is opened as far
   as its first 64 MB and plays at once; the rest is read a step at a time as it plays (`MdMedia.More`, from
-  `Play.Advance`), each step only what the disk has brought in already, a fourth thread asking for it ahead
-  (`MADV_WILLNEED`, 4 MB at a time). A seek further than it's read waits there, paused, until it is. A 5.7 GB MKV
+  `Play.Advance`), each step only what the disk has brought in already, a fourth thread reading it ahead, 1 MB at a
+  time. A seek further than it's read waits there until it is, and can be paused or set playing meanwhile. A 5.7 GB MKV
   opens in about 0.15 s from a cold cache, where reading its packets' places all through it took 8 s; an MP4 the same
-  size, in 0.08 s.
+  size, in 0.08 s. If a file's cut short while it plays, or its disk's pulled out, it's closed with a word about it
+  (`Play.NotThere`).
 - **The clock** follows the sound: where the sound sent to SDL ends, less what's still queued and what
   the device holds. It runs on the wall clock and is steered gently towards that, because the device
   takes sound in blocks and the raw value moves in steps of tens of milliseconds. Each frame shows the
   newest picture that's due. After a seek, playing holds until the first picture at the new place is
   ready, so sound and picture start together.
+- **Keeping up.** If a film has more pictures than the computer can decode in time, the pictures keep to the sound,
+  not the other way round: one that's late already isn't decoded if no other needs it (H.264's and HEVC's say so:
+  `MdVideo.Spare`), and when they're over 0.2 s behind, decoding goes on from a later key frame if there's one near.
+  A film without sound shows every picture, however late.
+- **Sound that's missing.** Where a recording lost some of its sound, or has none, there's silence as long, so what's
+  after it is still in time with the pictures: medialib keeps the sound to the file's own times.
 - **Pictures** (`src/player/view.phi`) are decoded whole when they're opened (a 20-megapixel JPEG takes about
   0.3 s), the folder's next one on a thread of its own while this one's looked at, then halved as often as needed, and drawn from the copy nearest above the size they're shown at, so a
   photograph drawn small doesn't sparkle. What's see-through shows a pattern of squares. An SVG
@@ -196,9 +203,14 @@ src/player/shaders.phi the SPIR-V for the two shaders, made by tools/make_shader
 
 ## Testing
 
+`tools/check.py` checks a build in about 15 seconds, with no window and nothing heard: it makes small files with
+ffmpeg and plays them (colours, sound with a gap in it, a file read in steps, one cut short, a folder of 700
+pictures). To run the player silently by hand, set `SDL_VIDEO_DRIVER=offscreen SDL_AUDIO_DRIVER=dummy`.
+
 `phimedia --shot MS OUT [--seek S] [--pause] [--mouse X Y] [--size W H] [FILE]` plays for MS
 milliseconds, writes the window's pixels to OUT (raw BGRA) and exits, printing the size and timing
-counters (frames shown and skipped, the largest step of the clock between frames):
+counters (frames shown, skipped, and passed over undecoded; how far the picture was behind the sound; the largest
+step of the clock between frames):
 
 ```
 build/phimedia/phimedia --shot 3000 /tmp/shot.raw --seek 7 video.mp4
@@ -207,10 +219,14 @@ ffmpeg -f rawvideo -pixel_format bgra -video_size 1280x720 -i /tmp/shot.raw shot
 
 Measured on an Intel Arc (Meteor Lake) laptop: 1280×720 and 1920×1080 H.264 at 30 fps and 854×480
 VP8 at 25 fps show every frame with none skipped; H.264 decodes at about 6 ms a frame at
-1080p (8 Mbit/s), and 1080p at 60 fps keeps up (2 of 235 skipped in 4 seconds at 15 Mbit/s).
+1080p (8 Mbit/s), and 1080p at 60 fps keeps up (2 of 235 skipped in 4 seconds at 15 Mbit/s). H.264 at 4K and 30 fps
+(40 Mbit/s) is about 12 ms behind the sound on average; at 4K and 60 fps (59 Mbit/s), more than it can decode, it
+shows between half and two thirds of the pictures, about 0.2 s behind on average and up to 1 s at worst.
 
 ## Limits
 
+- VP9's HDR isn't made SDR (AV1's and HEVC's is): only the container says that it's HDR, and medialib doesn't read that
+  yet. It looks washed out.
 - Files of any size open (tested past 5 GB: MP4, MKV, AVI with OpenDML). An AVI's packets are found by reading
   it all through first, which for a file of gigabytes takes a few seconds from the disk. MPEG transport and program
   streams (.ts, .m2ts, .vob) have their streams put together in memory, so those of more than about 2 GB won't open

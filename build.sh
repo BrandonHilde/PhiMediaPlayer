@@ -26,6 +26,15 @@ if [ ! -d "$library/libs" ]; then
 	git clone --depth 1 --branch "${PHI_CODE_LIBRARY_BRANCH:-main}" https://github.com/BrandonHilde/PHI-Code-Library "$library"
 fi
 
+# (a copy got some time ago may lack what the player has come to need: said here, not as an error in a file
+# nobody's opened)
+if ! grep -qs '\[Spare:' "$library/libs/media/medialib/video.phi"; then
+	echo "The PHI Code Library in $library is older than this PHI Media needs." >&2
+	echo "Bring it up to date (git -C '$library' pull), or if it's the copy in .deps/, take that away and" >&2
+	echo "run this again: it's got anew. PHI_CODE_LIBRARY names another copy." >&2
+	exit 1
+fi
+
 # each library's main file and its folder of modules, beside the program (where their `use` lines
 # look for each other)
 for entry in core:corelib font:fontlib vector:vectorlib media:medialib image:imagelib svg:svglib; do
@@ -40,6 +49,9 @@ rm -f src/*.philib
 echo "== building PHI Media"
 # (--x86-64-v2: for CPUs since about 2011; an older one is told so. HEVC's quicker loops are quicker still with it)
 "$phi" build src/phimedia.phi --target linux64 --x86-64-v2 -o build/phimedia
+
+# (what the library asks to go with a build: install.sh puts it beside PHI Media's own)
+cp "$library/NOTICE" build/phimedia/NOTICE-PHI-Code-Library
 
 if [ "${1:-}" = "run" ]; then
 	shift

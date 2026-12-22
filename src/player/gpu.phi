@@ -1174,6 +1174,9 @@ phi.Gpu:Library
 		call Vk.DestroyPipeline: device pipeline 0;
 		call Vk.DestroyPipelineLayout: device pipe_layout 0;
 		call Vk.DestroyDescriptorSetLayout: device set_layout 0;
+		call Vk.DestroyPipeline: device yuv_pipeline 0;
+		call Vk.DestroyPipelineLayout: device yuv_pipe_layout 0;
+		call Vk.DestroyDescriptorSetLayout: device yuv_set_layout 0;
 		call Vk.DestroyDescriptorPool: device descriptor_pool 0;
 		call Vk.DestroySampler: device sampler 0;
 		call Vk.DestroyRenderPass: device render_pass 0;

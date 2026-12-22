@@ -84,6 +84,7 @@ phi.Gallery:Library
 	# the helpers, and what they share with their threads (under lock_)
 	lock lock_;
 	GalleryHelper helpers[6];
+	int threads[6];                     # and the thread that asks each
 	int started: 0;
 	int most: 2;
 	bln quit: false;
@@ -333,21 +334,20 @@ phi.Gallery:Library
 			if helpers:started.got is 0 or helpers:started.path is 0 return;
 			int t: (Threads.Start: addr HelperThread started StackSize.HUGE);
 			if t < 0 return;
+			threads:started is t;
 			started++;
 		;;
 	[end]
 
-	# when the program ends: the helpers are stopped (and would stop themselves, finding nobody there)
+	# when the program ends: each thread stops its helper (which would stop itself, finding nobody there)
 	[Stop]
 		locked lock_
 			quit is true;
 		;;
 		while int i: 0; i < started; i++;
-			ptr<SDL_Process> p: helpers:i.process;
-			if p is not 0
-				bln killed: (SDL.KillProcess: p true);
-			;;
+			call Threads.Wait: threads:i;
 		;;
+		started is 0;
 	[end]
 
 	# asks one helper for what's wanted of it, and waits for it
@@ -360,13 +360,21 @@ phi.Gallery:Library
 				wanted is (me.state is ASKED);
 				over is quit;
 			;;
-			if over return;
+			if over
+				call End: me;
+				return;
+			;;
 			if not wanted
 				if me.process is not 0 and (SDL.GetTicks) - me.used_ms > 10000
 					# (nothing's been wanted for a while: not kept for nothing)
 					call End: me;
 				;;
-				call SDL.Delay: 4;
+				if me.process is 0
+					call SDL.Delay: 15;
+				;;
+				else
+					call SDL.Delay: 4;
+				;;
 				continue;
 			;;
 			bln good: (Ask: me);
@@ -609,8 +617,16 @@ phi.Gallery:Library
 		if first < 0
 			first is 0;
 		;;
+		if in_sight > CELLS
+			in_sight is CELLS;
+		;;
+		# (as many again on from there, and as many before: but no more in all than there are cells, or
+		# what's made for one would take another's, which would be made again, without end)
+		int around: (CELLS - in_sight) / 2;
+		if around > in_sight
+			around is in_sight;
+		;;
 		int next_: first;
-		# (as many again on from there, and as many before)
 		int order: 0;
 		while int i: 0; i < started; i++;
 			int state: IDLE;
@@ -623,7 +639,7 @@ phi.Gallery:Library
 			;;
 			int f: -1;
 			while f < 0 and order < 3
-				int stop: first + in_sight * 2;
+				int stop: first + in_sight + around;
 				if order is 0
 					stop is first + in_sight;
 				;;
@@ -643,7 +659,7 @@ phi.Gallery:Library
 				if f < 0
 					order++;
 					if order is 2
-						next_ is first - in_sight;
+						next_ is first - around;
 						if next_ < 0
 							next_ is 0;
 						;;

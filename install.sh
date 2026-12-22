@@ -31,7 +31,7 @@ if [ "$(id -u)" != 0 ] && [ -z "${PREFIX:-}" ]; then
 fi
 
 if [ "${1:-}" = "--remove" ]; then
-	rm -f "$program" "$entry" "$icon" "$papers/LICENSE" "$papers/NOTICE"
+	rm -f "$program" "$entry" "$icon" "$papers/LICENSE" "$papers/NOTICE" "$papers/NOTICE-PHI-Code-Library"
 	rmdir "$papers" 2>/dev/null || true
 	refresh
 	echo "PHI Media is removed from $prefix"
@@ -39,7 +39,7 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 built="$here/build/phimedia/phimedia"
-if [ ! -x "$built" ]; then
+if [ ! -x "$built" ] || [ ! -f "$here/build/phimedia/NOTICE-PHI-Code-Library" ]; then
 	echo "There's no build yet: run ./build.sh first (not with sudo)" >&2
 	exit 1
 fi
@@ -47,6 +47,7 @@ install -D -m 755 "$built" "$program"
 install -D -m 644 "$here/install/org.phi.media.svg" "$icon"
 install -D -m 644 "$here/LICENSE" "$papers/LICENSE"
 install -D -m 644 "$here/NOTICE" "$papers/NOTICE"
+install -D -m 644 "$here/build/phimedia/NOTICE-PHI-Code-Library" "$papers/NOTICE-PHI-Code-Library"
 install -d "$(dirname "$entry")"
 sed "s|@BIN@|$prefix/bin|" "$here/install/org.phi.media.desktop" > "$entry"
 chmod 644 "$entry"

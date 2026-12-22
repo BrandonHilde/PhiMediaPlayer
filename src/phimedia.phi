@@ -191,7 +191,7 @@ phi.PhiMedia:Program
 	call View.Start;
 	video_yuv is (Gpu.NewYuv: 16 16 8 8);
 	filters:0.name is 'Video, sound and pictures';
-	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;heic;heif;hif;svg;svgz;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;hevc;h265;265;ivf;divx;xvid;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;dts;wav;3gp';
+	filters:0.pattern is 'jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;ico;cur;tga;qoi;ppm;pgm;pbm;pnm;pam;tif;tiff;avif;avifs;heic;heif;hif;svg;svgz;mp4;m4v;m4a;mov;webm;mkv;mka;avi;ts;m2ts;mts;mpg;mpeg;vob;m2v;m1v;h264;264;hevc;h265;265;ivf;divx;xvid;mp3;mp2;mp1;mpa;aac;adts;latm;ac3;eac3;ec3;flac;ogg;oga;opus;dts;wav;3gp';
 	filters:1.name is 'All files';
 	filters:1.pattern is '*';
 
@@ -225,6 +225,9 @@ phi.PhiMedia:Program
 			call Script;
 		;;
 		call Play.Update;
+		if Play.loaded and (Play.Lost)
+			call LostFile;
+		;;
 		if (View.Update: (SDL.GetTicks)) and not Gallery.shown
 			dirty is true;
 		;;
@@ -526,7 +529,10 @@ phi.PhiMedia:Program
 			;;
 			log 'picture ' View.name ' ' View.w 'x' View.h ' level ' View.in_texture ' frame ' index ' of folder ' View.here + 1 '/' View.files ' zoom ' ((View.Scale: w h) * 100.0 + 0.5) as int ' pan ' View.pan_x as int ' ' View.pan_y as int ' turns ' View.turns ' playing ' View.playing ' opened in ' View.took_ms ' ms, waited ' View.waited_ms ' error ' View.error '\n';
 		;;
-		log 'shot ' Gpu.capture_w 'x' Gpu.capture_h ' format ' Gpu.format ' clock ' (Play.Clock) ' shown ' Play.shown_us ' frames ' Play.frames_shown ' skipped ' Play.frames_skipped ' step ' Play.biggest_step ' long ' Play.long_steps ' latency ' Play.latency_us '\n';
+		if Play.loaded
+			log 'playing ' Play.name ': ' Play.about '  ·  ' Play.duration_us / 1000 ' ms going ' (Play.Going) ' muted ' Play.muted '\n';
+		;;
+		log 'shot ' Gpu.capture_w 'x' Gpu.capture_h ' format ' Gpu.format ' clock ' (Play.Clock) ' shown ' Play.shown_us ' frames ' Play.frames_shown ' skipped ' Play.frames_skipped ' passed ' Play.frames_passed ' behind ' (Play.behind_us / (Play.behind_n + 1) as i64 / 1000) ' ms, at most ' (Play.behind_most / 1000) ' step ' Play.biggest_step ' long ' Play.long_steps ' latency ' Play.latency_us '\n';
 		running is false;
 		shot_ms is 0;
 	[end]
@@ -590,7 +596,6 @@ phi.PhiMedia:Program
 			str title: '';
 			title is Play.name ' — PHI Media';
 			bln titled: (SDL.SetWindowTitle: window title);
-			call Play.SetVolume: Play.volume;
 			moved_ms is (SDL.GetTicks);
 			if shot_ms > 0
 				log 'opened ' Play.name ' in ' Play.took_ms ' ms\n';
@@ -606,6 +611,19 @@ phi.PhiMedia:Program
 			bln titled: (SDL.SetWindowTitle: window 'PHI Media');
 			log 'PHI Media: ' Play.error '\n';
 		;;
+		dirty is true;
+	[end]
+
+	# what's playing isn't there any more: another program cut the file short, or its disk was pulled out
+	[LostFile]
+		str was: '';
+		was is Play.name;
+		call Play.Close;
+		Play.error is was ': the file was cut short, or its disk was taken away';
+		bln titled: (SDL.SetWindowTitle: window 'PHI Media');
+		log 'PHI Media: ' Play.error '\n';
+		gallery_paused is false;
+		dragging is NOTHING;
 		dirty is true;
 	[end]
 
@@ -813,7 +831,7 @@ phi.PhiMedia:Program
 		gallery_at is (SDL.GetTicks);
 		dragging is NOTHING;
 		click_at is 0;
-		if Play.has_video and (Play.playing or Play.holding)
+		if Play.has_video and (Play.Going)
 			# (a video's stopped while it can't be seen; a sound goes on)
 			call Play.Pause;
 			gallery_paused is true;
@@ -1140,7 +1158,7 @@ phi.PhiMedia:Program
 			return;
 		;;
 		call Play.Toggle;
-		if Play.playing or Play.holding
+		if (Play.Going)
 			flash_icon is Ui.BIG_PLAY;
 		;;
 		else
@@ -1590,7 +1608,7 @@ phi.PhiMedia:Program
 		;;
 		# the buttons
 		int play_icon: Ui.PLAY;
-		if Play.playing or Play.holding
+		if (Play.Going)
 			play_icon is Ui.PAUSE;
 		;;
 		call Button: PLAY_BUTTON play_x play_icon a false;
